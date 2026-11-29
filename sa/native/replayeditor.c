@@ -1582,7 +1582,7 @@ static void window_goto(int f)
 {
     if (f < 0) f = 0;
     if (f >= nfr) f = nfr - 1;
-    int refilled = 0;
+    int refilled = 0, was_at = cur_index() == f;     /* playing on: the entities exist already */
     if (f < w0 || (f >= w1 - 1 && w1 < nfr)) {
         fill_window(f > 30 ? f - 30 : 0);         /* keep a few frames behind for stepping back */
         if (f >= w1 - 1 && w1 < nfr) fill_window(f);
@@ -1593,7 +1593,7 @@ static void window_goto(int f)
        first frame the DELETED packets of subs out of range): jumping into the
        middle of a slot skips them - the main player was missing until the next
        slot. Like the direct seek: play from the slot's first frame to f - 1. */
-    if (refilled || cur_index() != f) {
+    if (!was_at && (refilled || cur_index() != f)) {
         int g = f, i;
         while (g > w0 && lw_slot[g - 1] == lw_slot[f]) g--;
         if (g < f) {
