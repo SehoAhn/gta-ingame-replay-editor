@@ -1247,6 +1247,36 @@ n_early = frames_total()
 check(toast_with("SUB 1 START -") and n_early > NFR + 20, "Shift+[ x2 -> sub -1 s, project starts earlier (%s frames)" % n_early)
 frs = slot_frames()
 check(not merged_ok(frs), "merged frames with a pre-main part follow the rules %s" % merged_ok(frs))
+if SMOOTH:     # sub packets are its state at the corrected moment: frames j, j+1 blended by w
+    _MF = list(pframes(rep_bufs))
+    _main_peds = set(r[1] for f in _MF for t, _b, _o, r in f if t == 4)
+    _main_veh = set(r[1] for f in _MF for t, _b, _o, r in f if t in VEHT)
+    _byt = {struct.unpack_from("<I", r, 4)[0]: fr for fr in frs for t, r, _b in fr if t == 9}   # main frames: TIMER = the main's
+    nchk = nbl = bad = 0; why = ""
+    for i in range(60, min(NFR - 2, 400)):
+        R = CT[i] + 1000                                   # sub (= main recording, 1 s earlier) at that moment
+        j = max(q for q in range(len(CT)) if CT[q] <= R) if R >= CT[0] else 0
+        if j + 1 >= len(CT): break
+        w = (R - CT[j]) / (CT[j + 1] - CT[j])
+        for _ty, _mo in ((4, 24), (1, 4), (2, 4), (15, 4), (17, 4)):
+            A = {r[1]: r for t, _b, _o, r in _MF[j] if t == _ty}; B = {r[1]: r for t, _b, _o, r in _MF[j + 1] if t == _ty}
+            cands = []
+            for q in A:
+                if q not in B: cands.append((list(struct.unpack_from("<3f", A[q], _mo)), 0.0)); continue   # not in j+1: as recorded
+                pa = struct.unpack_from("<3f", A[q], _mo); pb = struct.unpack_from("<3f", B[q], _mo)
+                if math.dist(pa, pb) > 0.15 * max(1, _T[j + 1] - _T[j]): cands.append((list(pa), 0.0)); continue   # a jump: not blended
+                cands.append(([x + (y - x) * w for x, y in zip(pa, pb)], math.dist(pa, pb)))
+            subs_here = [r for t, r, _b in _byt.get(_T[i], []) if t == _ty and r[1] not in (_main_peds if _ty == 4 else _main_veh)]
+            for r in subs_here:
+                pos = struct.unpack_from("<3f", r, _mo)
+                rv = struct.unpack_from("<3b", r, _mo + 12); fv = struct.unpack_from("<3b", r, _mo + 15)
+                nchk += 1
+                best = min(cands, key=lambda c: math.dist(c[0], pos)) if cands else None
+                if not best or math.dist(best[0], pos) > 2e-3 or abs(math.hypot(*rv) - 127) > 2 or abs(math.hypot(*fv) - 127) > 2:
+                    bad += 1; why = why or "frame %d w %.2f pos %s best %s" % (i, w, pos, best)
+                elif 0.2 < w < 0.8 and best[1] > 0.05: nbl += 1
+    check(nchk > 100 and bad == 0 and nbl > 20,
+          "SMOOTH: sub peds / vehicles = blend of sub frames j, j+1 at the corrected moment (%d checked, %d mid-blend, %d bad %s)" % (nchk, nbl, bad, why))
 # SA keeps entities missing from a frame: after the sub's end its slots get DELETED packets
 main_peds = set(r[1] for f in pframes(rep_bufs) for t, _b, _o, r in f if t == 4)
 sub_peds = set(r[1] for fr in frs for t, r, _b in fr if t == 4) - main_peds
@@ -1280,7 +1310,15 @@ def pos_at(T):                                             # main player at main
     return MP[-1]
 pre = kfr - 61                                             # project frame of the main start
 def main_at(f): return MP[f - pre]
-def sub_at(f): return pos_at(MT[f - pre] + 1000)           # SUB 1 starts 1 s before the main
+def ct_pos(ms):                                            # main player at corrected time ms (CT axis)
+    if ms <= CT[0]: return MP[0]
+    for i in range(len(CT) - 1):
+        if CT[i] <= ms < CT[i + 1]:
+            u = (ms - CT[i]) / (CT[i + 1] - CT[i])
+            return [MP[i][k] + (MP[i + 1][k] - MP[i][k]) * u for k in range(3)]
+    return MP[-1]
+def sub_at(f):                                             # SUB 1 starts 1 s before the main
+    return ct_pos(CT[f - pre] + 1000) if SMOOTH else pos_at(MT[f - pre] + 1000)
 def aim_err(P):
     fw, pc = camfwd(), campos()
     d = [P[0] - pc[0], P[1] - pc[1], P[2] + 0.6 - pc[2]]

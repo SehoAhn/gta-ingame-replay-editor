@@ -485,19 +485,19 @@ static float g_ct[MAXF];
    taken back, so the timing stays within about 0.1 s of the recording. */
 #define RT_W 6
 #define RT_L 40
-static void ct_retime(int a0, int n)
+static const float *g_rtpos[MAXF];        /* ct_retime input: the player position of each frame */
+static void ct_retime_arr(float *ct, int n)
 {
     static float d[MAXF], dt[MAXF], rt[MAXF], e[MAXF + 1];
     int i, j, k;
     for (i = 0; i + 1 < n; i++) {
-        const float *pa = (const float *)(chunk_base(fr_gslot[pmc[a0 + i]]) + fr_goff[pmc[a0 + i]] + 0x4C);
-        const float *pb = (const float *)(chunk_base(fr_gslot[pmc[a0 + i + 1]]) + fr_goff[pmc[a0 + i + 1]] + 0x4C);
+        const float *pa = g_rtpos[i], *pb = g_rtpos[i + 1];
         float x = pb[0] - pa[0], y = pb[1] - pa[1], z = pb[2] - pa[2];
         d[i] = fsqrt_(x * x + y * y + z * z);
-        dt[i] = g_ct[a0 + i + 1] - g_ct[a0 + i];
+        dt[i] = ct[i + 1] - ct[i];
     }
 #define RT_CUT(q) (dt[q] <= 0 || d[q] > dt[q] * 0.15f)
-    rt[0] = g_ct[a0];
+    rt[0] = ct[0];
     for (i = 0; i + 1 < n; i++) {
         float D = 0, T = 0, v, s;
         for (j = i; j >= 0 && j >= i - RT_W && !RT_CUT(j); j--) { D += d[j]; T += dt[j]; }
@@ -508,13 +508,19 @@ static void ct_retime(int a0, int n)
         rt[i + 1] = rt[i] + s;
     }
     e[0] = 0;
-    for (i = 0; i < n; i++) e[i + 1] = e[i] + (rt[i] - g_ct[a0 + i]);
+    for (i = 0; i < n; i++) e[i + 1] = e[i] + (rt[i] - ct[i]);
     for (i = 0; i < n; i++) {
         int lo = i - RT_L < 0 ? 0 : i - RT_L, hi = i + RT_L + 1 > n ? n : i + RT_L + 1;
-        g_ct[a0 + i] = rt[i] - (e[hi] - e[lo]) / (float)(hi - lo);
+        ct[i] = rt[i] - (e[hi] - e[lo]) / (float)(hi - lo);
     }
-    for (k = 1; k < n; k++) if (g_ct[a0 + k] < g_ct[a0 + k - 1] + 1.0f) g_ct[a0 + k] = g_ct[a0 + k - 1] + 1.0f;
+    for (k = 1; k < n; k++) if (ct[k] < ct[k - 1] + 1.0f) ct[k] = ct[k - 1] + 1.0f;
 #undef RT_CUT
+}
+static void ct_retime(int a0, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) g_rtpos[i] = (const float *)(chunk_base(fr_gslot[pmc[a0 + i]]) + fr_goff[pmc[a0 + i]] + 0x4C);
+    ct_retime_arr(g_ct + a0, n);
 }
 static void ct_build(void)
 {
@@ -525,6 +531,10 @@ static void ct_build(void)
     if (!g_smooth || nfr < 3) return;
     for (a0 = 0; a0 < nfr && pm[a0] < 0; a0++) {}           /* the main replay's frames */
     for (n = 0; a0 + n < nfr && pm[a0 + n] >= 0; n++) {}
+    if (a0 > 0 && n >= 2) {                                  /* its first frame: the main's own previous TIMER */
+        g_ct[a0] = (float)(int)(fr_time[a0] - fr_time[0]) - (float)(int)(fr_time[a0 + 1] - fr_time[a0]);
+        if (g_ct[a0] < g_ct[a0 - 1]) g_ct[a0] = g_ct[a0 - 1];
+    }
     if (n >= 3) {
         float end0 = g_ct[a0 + n - 1];
         ct_retime(a0, n);
@@ -547,11 +557,63 @@ static float seg_u(float t, int fa, int fb)
     float d = tpos((float)fb) - tpos((float)fa);
     return d > 0 ? (tpos(t) - tpos((float)fa)) / d : 0.0f;
 }
+/* Subs (SMOOTH): every sub gets the same corrected times on the project's
+   ms axis (sub_rel: 0 = main start), sct[k][j], from its own player. A
+   project frame p shows the moment R(p) = g_ct[p] + rel_ms(0) (the corrected
+   main time on that axis); the sub's state there is between its frames j and
+   j + 1 by the share psw[k][p] (encode_merged blends the packets). */
+static float sct[MAXSUB][MAXF], psw[MAXSUB][MAXF];
+static const float *sub_gpos(const Sub *S, int j);
+static int rel_ms(int p);
+static void sub_ct_build(int k)
+{
+    Sub *S = &subs[k];
+    int j, n = S->nf;
+    float *c = sct[k];
+    for (j = 1; j < n; j++) c[j] = (float)sub_rel(k, j - 1);
+    if (n > 0) c[0] = n > 1 ? (float)(2 * sub_rel(k, 0) - sub_rel(k, 1)) : (float)sub_rel(k, 0);
+    for (j = 1; j < n; j++) if (c[j] < c[j - 1]) c[j] = c[j - 1];
+    if (n < 3 || S->gslot[0] == 0xFF) return;
+    for (j = 0; j < n; j++) g_rtpos[j] = sub_gpos(S, j);
+    ct_retime_arr(c, n);
+}
+/* sub k at ms R (project axis): frame j and share w to j + 1 */
+static void sub_at(int k, float R, int *jo, float *wo)
+{
+    const float *c = sct[k];
+    int lo = 0, hi = subs[k].nf - 1;
+    *wo = 0;
+    if (hi < 0) { *jo = 0; return; }
+    if (R <= c[0]) { *jo = 0; return; }
+    while (lo < hi) { int m = (lo + hi + 1) / 2; if (c[m] <= R) lo = m; else hi = m - 1; }
+    *jo = lo;
+    if (lo + 1 < subs[k].nf && c[lo + 1] > c[lo]) *wo = fclamp((R - c[lo]) / (c[lo + 1] - c[lo]), 0.0f, 1.0f);
+}
+static void sub_smooth_map(void)
+{
+    int k, p, j, last;
+    float w, r0;
+    for (k = 0; k < g_nsub; k++) for (p = 0; p < nfr; p++) psw[k][p] = 0;
+    if (!g_smooth || !g_nsub || nfr <= 0) return;
+    r0 = (float)rel_ms(0);
+    for (k = 0; k < g_nsub; k++) {
+        sub_ct_build(k);
+        last = 0;
+        for (p = 0; p < nfr; p++) {
+            if (ps[k][p] < 0) continue;                /* the sub's lifetime stays as it was */
+            sub_at(k, g_ct[p] + r0, &j, &w);
+            if (j < last) { j = last; w = 0; }          /* never backwards (headers are scanned forward) */
+            last = j;
+            ps[k][p] = j; psw[k][p] = w;
+        }
+    }
+}
 static int build_project_(void);
 static int build_project(void)
 {
     int r = build_project_();
     ct_build();
+    if (r) sub_smooth_map();
     return r;
 }
 static int build_project_(void)
@@ -728,6 +790,19 @@ static void target_pos(int tg, float t, float *out)
     t = fclamp(t, 0, (float)(nfr - 1));
     a = (int)ffloor_(t);
     b = a + 1 < nfr ? a + 1 : a;
+    if (g_smooth) {                       /* as shown: the merged states of frames a and b, blended */
+        float q[2][3], r0 = (float)rel_ms(0), wv;
+        int pp, jj, m;
+        for (m = 0; m < 2; m++) {
+            pp = m ? b : a;
+            sub_at(k, g_ct[pp] + r0, &jj, &wv);
+            pa = sub_gpos(S, jj); pb = sub_gpos(S, jj + 1 < S->nf ? jj + 1 : jj);
+            for (j = 0; j < 3; j++) q[m][j] = pa[j] + (pb[j] - pa[j]) * wv;
+        }
+        u = t - (float)a;
+        for (j = 0; j < 3; j++) out[j] = q[0][j] + (q[1][j] - q[0][j]) * u;
+        return;
+    }
     T = (float)rel_ms(a) + (float)(rel_ms(b) - rel_ms(a)) * (t - (float)a);
     j = ps[k][a];
     if (j < 0) j = T < (float)sub_rel(k, 0) ? 0 : S->nf - 1;
@@ -1485,6 +1560,37 @@ static void sort_by_index(u8 **a, int n)
 /* project frame p: main packets (globals from the clamped main frame where
    there is no main) + remapped sub packets; recorded order PARTICLE*, GENERAL,
    CLOCK, WEATHER, TIMER, vehicles, (PED_HEADER) PED_UPDATE, BULLET, MISC, END */
+/* position (3 floats) + compressed right / forward (3 x int8 each, x127)
+   of a vehicle (+4) or ped (+24) packet, blended a -> b by w into d */
+static int pk_mat_off(u8 t) { return t == 4 ? 24 : is_veh(t) ? 4 : -1; }
+static void blend_mat(u8 *d, const u8 *a, const u8 *b, float w)
+{
+    float r[3], f[3], l, dp;
+    int i;
+    const float *pa = (const float *)a, *pb = (const float *)b;
+    float *pd = (float *)d;
+    for (i = 0; i < 3; i++) pd[i] = pa[i] + (pb[i] - pa[i]) * w;
+    for (i = 0; i < 3; i++) {
+        r[i] = (float)(signed char)a[12 + i] + ((float)(signed char)b[12 + i] - (float)(signed char)a[12 + i]) * w;
+        f[i] = (float)(signed char)a[15 + i] + ((float)(signed char)b[15 + i] - (float)(signed char)a[15 + i]) * w;
+    }
+    l = fsqrt_(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    if (l < 1.0f) { memcpy(d + 12, (w < 0.5f ? a : b) + 12, 6); return; }
+    for (i = 0; i < 3; i++) r[i] /= l;
+    dp = f[0] * r[0] + f[1] * r[1] + f[2] * r[2];
+    for (i = 0; i < 3; i++) f[i] -= dp * r[i];
+    l = fsqrt_(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    if (l < 1.0f) { memcpy(d + 12, (w < 0.5f ? a : b) + 12, 6); return; }
+    for (i = 0; i < 3; i++) f[i] /= l;
+    for (i = 0; i < 3; i++) {
+        float x = r[i] * 127.0f, y = f[i] * 127.0f;
+        d[12 + i] = (u8)(signed char)(int)(x + (x >= 0 ? 0.5f : -0.5f));
+        d[15 + i] = (u8)(signed char)(int)(y + (y >= 0 ? 0.5f : -0.5f));
+    }
+}
+static u8 *g_spk2[MAXPK];
+static int g_blends;                        /* diagnostics / tests: packets blended so far */
+
 static int encode_merged(int p, u8 *dst, int cap)
 {
     int mi = pm[p], nm, ns = 0, i, len = 0, nv = 0, np = 0, used = 0, k;
@@ -1493,16 +1599,38 @@ static int encode_merged(int p, u8 *dst, int cap)
     if (nm < 0) return -2;
     for (k = 0; k < g_nsub; k++) if (ps[k][p] >= 0) sub_headers_upto(k, ps[k][p]);
     for (k = 0; k < g_nsub; k++) {
-        int si = ps[k][p], n;
+        int si = ps[k][p], n, n2 = 0, i2 = 0;
+        float w = psw[k][p], lim = 0;
         if (si < 0) continue;
         n = sub_packets(k, si, g_spk, MAXPK);
         if (n < 0) return -2;
+        if (w > 1e-3f && si + 1 < subs[k].nf) {                 /* SMOOTH: blend toward the next sub frame */
+            n2 = sub_packets(k, si + 1, g_spk2, MAXPK);
+            if (n2 < 0) n2 = 0;
+            lim = (float)(int)(subs[k].ftime[si + 1] - subs[k].ftime[si]);
+            lim = (lim < 1 ? 1 : lim) * 0.15f;                    /* faster than 150 m/s: a jump, not blended */
+        }
         for (i = 0; i < n && ns < MAXPK; i++) {
             u8 t = g_spk[i][0];
-            int sz = PKT_SIZE[t];
+            int sz = PKT_SIZE[t], mo = pk_mat_off(t), q;
+            const u8 *nx = 0;
             if ((!is_veh(t) && t != 4 && t != 11 && t != 13 && t != 14) || (t == 11 && p > 0 && ps[k][p - 1] == si)) continue;
             if (used + sz > (int)sizeof(sub_scr)) return -2;
-            memcpy(sub_scr + used, g_spk[i], sz);
+            if (n2 && mo >= 0)                                   /* the same entity in the next frame (same order mostly) */
+                for (q = 0; q < n2; q++) {
+                    int c = (i2 + q) % n2;
+                    if (g_spk2[c][0] == t && g_spk2[c][1] == g_spk[i][1]) { nx = g_spk2[c]; i2 = c + 1; break; }
+                }
+            if (nx) {
+                const float *pa = (const float *)(g_spk[i] + mo), *pb = (const float *)(nx + mo);
+                float x = pb[0] - pa[0], y = pb[1] - pa[1], z = pb[2] - pa[2];
+                if (x * x + y * y + z * z > lim * lim) nx = 0;
+            }
+            if (nx) {
+                memcpy(sub_scr + used, w < 0.5f ? g_spk[i] : nx, sz);   /* other fields: the nearer frame */
+                blend_mat(sub_scr + used + mo, g_spk[i] + mo, nx + mo, w);
+                g_blends++;
+            } else memcpy(sub_scr + used, g_spk[i], sz);
             remap_sub(k, sub_scr + used);
             g_sall[ns++] = sub_scr + used;
             used += sz;

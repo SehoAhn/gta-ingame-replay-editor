@@ -210,7 +210,12 @@ With `SMOOTH=1` (default) the editor and PLAY of a `.prj` run the replay on a re
 around that time. The frame times are corrected from the main player's movement: each step gets
 the time that matches the player's speed averaged over about 0.4 s (not across a jump of the
 player; slow or still parts keep the recorded timing), and the total timing stays within about
-0.1 s of the recording. The player then moves evenly on screen even with a FREE camera. Camera keyframes and the weather / time
+0.1 s of the recording. The player then moves evenly on screen even with a FREE camera.
+Sub replays get the same correction from their own player. For every frame of the project
+each sub's vehicles and peds are placed at that same moment: their position and direction are
+blended between the two sub frames around it (other values, like wheels and animations, come
+from the nearer one; entities that appear, vanish or jump are not blended). Subs therefore move
+as evenly as the main player. Camera keyframes and the weather / time
 tracks are also interpolated by that time, so the camera and the player move evenly together.
 Stepping with ← → still moves by one recorded frame. PLAY of a `.rep` and the game's own replay
 (F1 / F3) are unchanged. `SMOOTH=0` brings back the old frame-by-frame playback.
