@@ -198,6 +198,23 @@ The status line of a SUB track lists its files in use (`LOOKS: ...`). Notes:
   - Removing a sub sets its keyframes back to the main player; later subs move up (SUB 3 becomes SUB 2).
 - Before the first keyframe the original camera is used; after the last keyframe the last keyframe's camera is held.
 
+## Smooth playback
+
+The game records a replay frame before it moves the world, so each frame holds the positions
+of the previous frame's time, and the recorded frames are not evenly spaced in time. Played one
+frame per game frame, the player then seems to jerk back and forth, which shows most with a
+FREE camera following them.
+
+With `SMOOTH=1` (default) the editor and PLAY of a `.prj` run the replay on a real-time clock
+(times the playback speed) and show each game frame blended between the two recorded frames
+around that time. The frame times are corrected from the main player's movement: each step gets
+the time that matches the player's speed averaged over about 0.4 s (not across a jump of the
+player; slow or still parts keep the recorded timing), and the total timing stays within about
+0.1 s of the recording. The player then moves evenly on screen even with a FREE camera. Camera keyframes and the weather / time
+tracks are also interpolated by that time, so the camera and the player move evenly together.
+Stepping with ← → still moves by one recorded frame. PLAY of a `.rep` and the game's own replay
+(F1 / F3) are unchanged. `SMOOTH=0` brings back the old frame-by-frame playback.
+
 ## Settings (`CLEO\ReplayEditor.ini`)
 
 ```
@@ -205,6 +222,7 @@ The status line of a SUB track lists its files in use (`LOOKS: ...`). Notes:
 LOOKAROUND_AUTO_RETURN=0   ; 0 = during a replay, a camera turned with the mouse does not return to the original camera (default)
                            ; 1 = stock (returns to the original camera after about 2 seconds)
 LOOKAROUND=1               ; 0 = disable the mouse look-around camera during replays
+SMOOTH=1                   ; 1 = smooth playback in the editor and .prj PLAY (default), 0 = one recorded frame per game frame
 
 [Display]
 FONT_SCALE=60              ; editor text size in % (100 = original size, 90/80/70/60..., 40–150)

@@ -10,7 +10,7 @@ semantics:
     0x156208E) ProcessLookAroundCam.
 usage: emu_editor.py some.rep
 """
-import struct
+import math, struct
 import re
 import sys
 import os
@@ -181,6 +181,7 @@ uc.mem_write(0x00384200, b"\x80" * 140); uc.mem_write(0x00384400, b"\x80" * 110)
 wr32(0xB74490, PEDPOOL); wr32(0xB74494, VEHPOOL)
 
 keys = set()
+SMOOTH = int(os.environ.get("EMU_SMOOTH", "1"))          # [Playback] SMOOTH
 state = {"finished": False, "plays": 0, "text": [], "timers": [], "streams": 0}
 rep_bufs = load(sys.argv[1])
 loaded = {"bufs": rep_bufs, "name": None}
@@ -337,7 +338,8 @@ def on_code(u, addr, size, _):
         v = (val if val is not None else read_cstr(arg(2))).encode("latin-1")[:arg(4) - 1]
         uc.mem_write(arg(3), v + b"\0"); ret, pop = len(v), 24
     elif name == "GetPrivateProfileIntA":
-        state["ini_path"] = read_cstr(arg(3)); ret, pop = state.get("ini_font", arg(2)), 16
+        state["ini_path"] = read_cstr(arg(3)); pop = 16
+        ret = SMOOTH if read_cstr(arg(1)) == "SMOOTH" else state.get("ini_font", arg(2))
     elif name == "SetScale":
         state["scales"].append(struct.unpack("<f", bytes(uc.mem_read(esp + 4, 4)))[0])
     elif name == "DeleteFileA":
@@ -455,6 +457,43 @@ def frame(press=()):
 # ---- frame table (Python) for expectations --------------------------------
 from repparse import frames as pframes  # noqa: E402
 NFR = sum(1 for _ in pframes(rep_bufs))
+_T = [struct.unpack_from("<I", raw, 4)[0] for f in pframes(rep_bufs) for t, _b, _o, raw in f if t == 9]
+CT = [-(_T[1] - _T[0])] + [_T[i - 1] - _T[0] for i in range(1, len(_T))]   # SMOOTH: positions are of the previous TIMER
+def _retime(CT, P):                                        # = ct_retime in the DLL
+    n = len(CT); W, L = 6, 40
+    d = [math.dist(P[i], P[i + 1]) for i in range(n - 1)]
+    dt = [CT[i + 1] - CT[i] for i in range(n - 1)]
+    cut = [dt[q] <= 0 or d[q] > dt[q] * 0.15 for q in range(n - 1)]
+    rt = [CT[0]]
+    for i in range(n - 1):
+        D = T = 0; j = i
+        while j >= 0 and j >= i - W and not cut[j]: D += d[j]; T += dt[j]; j -= 1
+        j = i + 1
+        while j + 1 < n and j <= i + W and not cut[j]: D += d[j]; T += dt[j]; j += 1
+        v = D / T if T > 0 else 0
+        st = dt[i]
+        if not cut[i] and v > 0.002 and d[i] > 0: st = min(max(d[i] / v, 0.4 * dt[i]), 2.5 * dt[i])
+        rt.append(rt[-1] + st)
+    e = [0]
+    for i in range(n): e.append(e[-1] + rt[i] - CT[i])
+    out = []
+    for i in range(n):
+        lo, hi = max(0, i - L), min(n, i + L + 1)
+        out.append(rt[i] - (e[hi] - e[lo]) / (hi - lo))
+    for k in range(1, n):
+        if out[k] < out[k - 1] + 1: out[k] = out[k - 1] + 1
+    return out
+_P = [struct.unpack_from("<3f", raw, 0x4C) for f in pframes(rep_bufs) for t, _b, _o, raw in f if t == 5]
+if SMOOTH and len(_P) == len(CT): CT = _retime(CT, _P)
+def ct_index(ms):                                           # frame shown at clock ms (SMOOTH)
+    i = 0
+    while i + 1 < len(CT) and CT[i + 1] <= ms: i += 1
+    return i
+def tpos(x):                                                # fractional frame -> time (frame number when not SMOOTH)
+    if not SMOOTH: return x
+    a = int(x)
+    return CT[a] if a + 1 >= len(CT) else CT[a] + (CT[a + 1] - CT[a]) * (x - a)
+def seg_u(t, fa, fb): return (tpos(t) - tpos(fa)) / (tpos(fb) - tpos(fa))
 
 def status_line():
     for t in state["text"]:
@@ -606,26 +645,51 @@ check(rd8(MODE) == 1 and not state["finished"], "paused at end does not finish p
 frame([0x20]); frame()
 check(shown() <= 2 and "PLAYING" in status_line(), "Space at end restarts from 0 (%s after 2 frames)" % shown())
 for _ in range(100): frame()
-check(abs(shown() - 101) <= 1, "1x plays one frame per game frame (%s)" % shown())
+if SMOOTH:
+    want = ct_index(CT[0] + 33 * 101)
+    check(abs(shown() - want) <= 2, "SMOOTH 1x: 101 game frames of 33 ms = frame %d of the recorded time (%s)" % (want, shown()))
+else:
+    check(abs(shown() - 101) <= 1, "1x plays one frame per game frame (%s)" % shown())
 # every frame, in order, exactly once at 1x from the start to the end
 if "PLAYING" in status_line(): frame([0x20]); frame()
 frame([0x33]); frame(); frame([0x24]); frame()
 state["timers"] = []
 frame([0x20])
-for _ in range(NFR + 20): frame()
+for _ in range((int((CT[-1] - CT[0]) / 33) + 40) if SMOOTH else NFR + 20): frame()
 seq = [t for i, t in enumerate(state["timers"]) if i == 0 or t != state["timers"][i - 1]]
 src_times = [struct.unpack_from("<I", raw, 4)[0] for f in pframes(rep_bufs) for t, _b, _o, raw in f if t == 9]
 check(len(seq) >= NFR - 3 and seq == src_times[NFR - len(seq):],
       "1x play-through processes every source frame once, in order (%d of %d)" % (len(seq), len(src_times)))
 check(rd8(MODE) == 1 and not state["finished"], "play-through to the end never finishes the playback")
+if SMOOTH:                                                   # one game frame of 33 ms from a frame: full frames, then the share
+    frame([0x20]); frame()
+    k0 = 40; seek_to = k0
+    frame([0x24]); frame()
+    while shown() < k0: frame([0x27]); frame()
+    state["interp_at"] = None
+    frame([0x20])
+    i1 = ct_index(CT[k0] + 33)
+    u1 = (CT[k0] + 33 - CT[i1]) / (CT[i1 + 1] - CT[i1])
+    ia = state.get("interp_at")
+    check(shown() == i1 and ia and abs(ia[2] - u1) < 0.01,
+          "SMOOTH: 33 ms after frame %d the clock shows frame %d + %.2f (blend %s)" % (k0, i1, u1, ia and round(ia[2], 3)))
+    frame()
+    ia2 = state.get("interp_at")
+    i2 = ct_index(CT[k0] + 66); u2 = (CT[k0] + 66 - CT[i2]) / (CT[i2 + 1] - CT[i2])
+    b2 = u2 if i2 != i1 else (u2 - u1) / (1 - u1)
+    check(shown() == i2 and ia2 and abs(ia2[2] - b2) < 0.01,
+          "SMOOTH: next game frame: frame %d + %.2f (blend of the rest %.3f, got %s)" % (i2, u2, b2, ia2 and round(ia2[2], 3)))
+    frame([0x20]); frame(); frame([0x23]); frame()          # paused at the end again, as before
 frame([0x35]); frame()
 s0 = shown()
 for _ in range(50): frame()
-check(abs(shown() - s0 - 200) <= 4 or (s0 + 200 > NFR - 1 and shown() == NFR - 1), "4x speed (%d -> %d)" % (s0, shown()))
+w4 = ct_index(CT[s0] + 50 * 33 * 4) - s0 if SMOOTH else 200
+check(abs(shown() - s0 - w4) <= 4 or (s0 + w4 >= NFR - 1 and shown() >= NFR - 2), "4x speed (%d -> %d)" % (s0, shown()))
 frame([0x31]); frame()
 s0 = shown()
 for _ in range(40): frame()
-check(abs(shown() - s0 - 10) <= 1 or s0 >= NFR - 2, "0.25x speed (%d -> %d)" % (s0, shown()))
+w1 = ct_index(CT[s0] + 40 * 33 * 0.25) - s0 if SMOOTH else 10
+check(abs(shown() - s0 - w1) <= 1 or s0 >= NFR - 2, "0.25x speed (%d -> %d)" % (s0, shown()))
 frame([0x33])
 for _ in range(NFR * 4): frame()
 check(rd8(MODE) == 1 and not state["finished"] and "PAUSED" in status_line(),
@@ -742,13 +806,14 @@ def frac15():
     q = [c - a for a, c in zip(kp0, campos())]
     return sum(x * y for x, y in zip(q, d)) / sum(x * x for x in d)
 def cat(u): return 0.5 * (u + 3 * u * u - 2 * u ** 3)   # spline with the end keys doubled
-EXPECT = [("SMOOTH", cat(0.25)), ("LINEAR", 0.25), ("EASE IN", cat(0.0625)), ("EASE OUT", cat(0.4375)),
-          ("EASE IN-OUT", cat(0.15625)), ("CONSTANT SPEED", 0.25)]
+U15 = seg_u(15, 0, 60)                                     # by time (SMOOTH) / 0.25
+EXPECT = [("SMOOTH", cat(U15)), ("LINEAR", U15), ("EASE IN", cat(U15 ** 2)), ("EASE OUT", cat(1 - (1 - U15) ** 2)),
+          ("EASE IN-OUT", cat(U15 * U15 * (3 - 2 * U15))), ("CONSTANT SPEED", U15)]
 frame([0x21]); frame([ord('B')]); frame()
 for name, want in EXPECT:
     got = frac15()
     check(name in hudline("KEYFRAMES") and abs(got - want) < 0.01,
-          "interp %s: progress at u=0.25 is %.3f (want %.3f) [%s]" % (name, got, want, hudline("KEYFRAMES")[-40:]))
+          "interp %s: progress at u=%.3f is %.3f (want %.3f) [%s]" % (name, U15, got, want, hudline("KEYFRAMES")[-40:]))
     frame([0x21]); frame([ord('B')]); frame()
 check("CUT" in hudline("KEYFRAMES"), "B after CONSTANT SPEED -> CUT (wraps): %s" % hudline("KEYFRAMES")[-30:])
 frame([0x21]); frame([ord('T')]); frame()
@@ -898,7 +963,8 @@ frame([0x22]); frame(); frame([0x2E]); frame()
 check("WEATHER KEYS 2" in hudline("START"), "helper key removed again")
 goto(120)
 goto(90)
-check(rd16(W_OLD) == 2 and rd16(W_NEW) == 3 and abs(fget(W_U) - 0.5) < 0.02, "SMOOTH: type 2 -> 3 blend 0.5 at frame 90 (%.3f)" % fget(W_U))
+_u = seg_u(90, 60, 120); _wu = _u * _u * (3 - 2 * _u)          # SMOOTH weather = ease in-out of the time share
+check(rd16(W_OLD) == 2 and rd16(W_NEW) == 3 and abs(fget(W_U) - _wu) < 0.02, "SMOOTH: type 2 -> 3 blend %.3f at frame 90 (%.3f)" % (_wu, fget(W_U)))
 check("SUNNY SMOG LA" in status_line(), "status line shows the weather: %s" % status_line())
 goto(40)
 wr16(W_OLD, 1); wr16(W_NEW, 1); frame()
@@ -920,9 +986,11 @@ for _ in range(10): frame([0x10, 0xBE]); frame([0x10])
 frame([0xBC]); frame()
 check("SELECTED 2: FRAME 121  " + hm(B + 650) in hudline("START"), "key 2 = key 1 + 10 h - 10 min = %s: %s" % (hm(B + 650), hudline("START")))
 goto(90)
-check(clk() == (B + 355) % 1440, "LINEAR time lapse: %s -> %s, frame 90 = %s (%s)" % (hm(B + 60), hm(B + 650), hm(B + 355), hm(clk())))
+U90 = seg_u(90, 60, 120)
+W90 = B + 60 + int(590 * U90)
+check(abs(clk() - W90 % 1440) <= 1, "LINEAR time lapse: %s -> %s, frame 90 (u %.3f) = %s (%s)" % (hm(B + 60), hm(B + 650), U90, hm(W90), hm(clk())))
 check("LINEAR" in hudline("START"), "time key shows LINEAR (the old SMOOTH): %s" % hudline("START")[-30:])
-for nm, uu in (("EASE IN", 0.25), ("EASE OUT", 0.75), ("EASE IN-OUT", 0.5)):
+for nm, uu in (("EASE IN", U90 ** 2), ("EASE OUT", 1 - (1 - U90) ** 2), ("EASE IN-OUT", U90 * U90 * (3 - 2 * U90))):
     frame([0x21]); frame([ord('B')]); ts = toast_with("TIME KEY 1"); frame(); goto(90)
     want = (B + 60 + int(590 * uu)) % 1440
     check(ts and ts[0].endswith("  " + nm) and abs(clk() - want) <= 1,
@@ -936,7 +1004,8 @@ frame([ord('K')]); frame()
 for _ in range(4): frame([0x10, 0xBE]); frame([0x10])
 check("SELECTED 3: FRAME 151  " + hm(B + 890) in hudline("START"), "key 3 = key 2 + 4 h: %s" % hudline("START"))
 goto(135)
-check(clk() == (B + 770) % 1440, "time runs forward (across midnight when needed): %s -> %s, frame 135 = %s (%s)" % (hm(B + 650), hm(B + 890), hm(B + 770), hm(clk())))
+W135 = B + 650 + int(240 * seg_u(135, 120, 150))
+check(abs(clk() - W135 % 1440) <= 1, "time runs forward (across midnight when needed): %s -> %s, frame 135 = %s (%s)" % (hm(B + 650), hm(B + 890), hm(W135), hm(clk())))
 frame([0x2E]); frame()
 check("TIME KEYS 2" in hudline("START"), "Del removes the selected time key")
 frame([0x26]); frame(); frame([0x26]); frame()
@@ -1020,11 +1089,13 @@ open_from_menu(1, P2)
 seen, nplay, envseen = [], 0, set()
 while rd8(MODE) == 1 and nplay < 400:
     seen.append(campos()); envseen.add((rd16(W_OLD), rd16(W_NEW), rd8(C_H))); nplay += 1; frame()
-check(status_line() is None and 160 <= nplay <= 180 and not state["finished"],
+PLAYN = (int((CT[200] - CT[30]) / 33), 170) if SMOOTH else (170, 170)
+def play_len_ok(n): return 0.85 * PLAYN[0] - 12 <= n <= 1.15 * PLAYN[0] + 12 if SMOOTH else 160 <= n <= 180
+check(status_line() is None and play_len_ok(nplay) and not state["finished"],
       "PLAY .prj: no HUD, plays start->end mark then returns to the game (%d frames)" % nplay)
-check(any(max(abs(a - b) for a, b in zip(c, keyA)) < 1e-3 for c in seen), "PLAY .prj shows the keyframe camera")
+check(any(max(abs(a - b) for a, b in zip(c, keyA)) < (0.5 if SMOOTH else 1e-3) for c in seen), "PLAY .prj shows the keyframe camera")
 check(not any(c[0] == 9999.0 for c in seen), "PLAY .prj: never overwritten by the game's live camera")
-check((3, 3, (B + 650) // 60 % 24) in envseen and (2, 3, (B + 355) // 60 % 24) in envseen, "PLAY .prj applies the weather and time tracks")
+check((3, 3, (B + 650) // 60 % 24) in envseen and any(e[0] == 2 and e[1] == 3 for e in envseen), "PLAY .prj applies the weather and time tracks")
 # the project works without its .rep
 saved_rep = FS.pop(("docs", "replay.rep"))
 for _ in range(100): frame()
@@ -1039,7 +1110,7 @@ exit_ed()
 open_from_menu(1, P2)
 nplay = 0
 while rd8(MODE) == 1 and nplay < 400: nplay += 1; frame()
-check(160 <= nplay <= 180, "PLAY .prj works without the .rep (%d frames)" % nplay)
+check(play_len_ok(nplay), "PLAY .prj works without the .rep (%d frames)" % nplay)
 FS[("docs", "replay.rep")] = saved_rep
 # old v2 project (no replay inside) still loads from its .rep
 v2 = bytearray(FS[("docs", P2)][:292 + 96]); struct.pack_into("<I", v2, 4, 2)

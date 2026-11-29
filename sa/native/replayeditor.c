@@ -468,7 +468,93 @@ static int sub_rel(int k, int j) { Sub *S = &subs[k]; return (int)(S->ftime[j] -
    frames plus every sub frame before the main start / after the main end
    (all subs merged by time, equal moments once) */
 static int g_players_ok;
+/* Smooth playback ([Playback] SMOOTH=1): CGame::Process records the replay
+   (CReplay::Update 0x53C090) before CWorld::Process (0x53C095) moves the
+   world, so the positions of frame i are those of the time of frame i-1's
+   TIMER. g_ct[i] = that corrected time (ms, project frame i); playback runs
+   on a clock and shows the state between two frames by its share. */
+static int g_smooth = 1;
+static float g_ct[MAXF];
+/* Frame times from the main player's movement. The time step of a frame's
+   physics is not the recorded TIMER difference (it comes from an earlier
+   frame), so the moving player covers uneven distances per recorded time.
+   Over the main replay each step's time is set to its distance divided by
+   the player's speed averaged over +-6 steps (no averaging across a jump of
+   the player, > 150 m/s); slow / still / jump steps keep the shifted TIMER
+   time. The long-term error to the shifted times (+-40 frames average) is
+   taken back, so the timing stays within about 0.1 s of the recording. */
+#define RT_W 6
+#define RT_L 40
+static void ct_retime(int a0, int n)
+{
+    static float d[MAXF], dt[MAXF], rt[MAXF], e[MAXF + 1];
+    int i, j, k;
+    for (i = 0; i + 1 < n; i++) {
+        const float *pa = (const float *)(chunk_base(fr_gslot[pmc[a0 + i]]) + fr_goff[pmc[a0 + i]] + 0x4C);
+        const float *pb = (const float *)(chunk_base(fr_gslot[pmc[a0 + i + 1]]) + fr_goff[pmc[a0 + i + 1]] + 0x4C);
+        float x = pb[0] - pa[0], y = pb[1] - pa[1], z = pb[2] - pa[2];
+        d[i] = fsqrt_(x * x + y * y + z * z);
+        dt[i] = g_ct[a0 + i + 1] - g_ct[a0 + i];
+    }
+#define RT_CUT(q) (dt[q] <= 0 || d[q] > dt[q] * 0.15f)
+    rt[0] = g_ct[a0];
+    for (i = 0; i + 1 < n; i++) {
+        float D = 0, T = 0, v, s;
+        for (j = i; j >= 0 && j >= i - RT_W && !RT_CUT(j); j--) { D += d[j]; T += dt[j]; }
+        for (j = i + 1; j + 1 < n && j <= i + RT_W && !RT_CUT(j); j++) { D += d[j]; T += dt[j]; }
+        v = T > 0 ? D / T : 0;
+        s = dt[i];
+        if (!RT_CUT(i) && v > 0.002f && d[i] > 0) s = fclamp(d[i] / v, 0.4f * dt[i], 2.5f * dt[i]);
+        rt[i + 1] = rt[i] + s;
+    }
+    e[0] = 0;
+    for (i = 0; i < n; i++) e[i + 1] = e[i] + (rt[i] - g_ct[a0 + i]);
+    for (i = 0; i < n; i++) {
+        int lo = i - RT_L < 0 ? 0 : i - RT_L, hi = i + RT_L + 1 > n ? n : i + RT_L + 1;
+        g_ct[a0 + i] = rt[i] - (e[hi] - e[lo]) / (float)(hi - lo);
+    }
+    for (k = 1; k < n; k++) if (g_ct[a0 + k] < g_ct[a0 + k - 1] + 1.0f) g_ct[a0 + k] = g_ct[a0 + k - 1] + 1.0f;
+#undef RT_CUT
+}
+static void ct_build(void)
+{
+    int i, a0, n;
+    for (i = 1; i < nfr; i++) g_ct[i] = (float)(int)(fr_time[i - 1] - fr_time[0]);
+    if (nfr > 0) g_ct[0] = nfr > 1 ? -(float)(int)(fr_time[1] - fr_time[0]) : 0.0f;
+    for (i = 1; i < nfr; i++) if (g_ct[i] < g_ct[i - 1]) g_ct[i] = g_ct[i - 1];
+    if (!g_smooth || nfr < 3) return;
+    for (a0 = 0; a0 < nfr && pm[a0] < 0; a0++) {}           /* the main replay's frames */
+    for (n = 0; a0 + n < nfr && pm[a0 + n] >= 0; n++) {}
+    if (n >= 3) {
+        float end0 = g_ct[a0 + n - 1];
+        ct_retime(a0, n);
+        for (i = a0 + n; i < nfr; i++) g_ct[i] += g_ct[a0 + n - 1] - end0;   /* sub frames after it move along */
+        for (i = 1; i < nfr; i++) if (g_ct[i] < g_ct[i - 1]) g_ct[i] = g_ct[i - 1];
+    }
+}
+/* fractional frame -> time used for interpolating keys (frame number when not smooth) */
+static float tpos(float x)
+{
+    int a;
+    if (!g_smooth || nfr <= 1) return x;
+    if (x <= 0) return g_ct[0];
+    if (x >= (float)(nfr - 1)) return g_ct[nfr - 1];
+    a = (int)x;
+    return g_ct[a] + (g_ct[a + 1] - g_ct[a]) * (x - (float)a);
+}
+static float seg_u(float t, int fa, int fb)
+{
+    float d = tpos((float)fb) - tpos((float)fa);
+    return d > 0 ? (tpos(t) - tpos((float)fa)) / d : 0.0f;
+}
+static int build_project_(void);
 static int build_project(void)
+{
+    int r = build_project_();
+    ct_build();
+    return r;
+}
+static int build_project_(void)
 {
     static int tl[MAXF];
     int i, k, p, n = 0, pre = 0, pass, mend, tmin, js[MAXSUB];
@@ -816,7 +902,7 @@ static int eval_path(float t, Pose *out)
     type = kf[i].type;
     if (type == KF_RECORDED) return 0;
     ip = kf[i].cut < IP_N ? kf[i].cut : IP_SMOOTH;
-    if (i + 1 < nkf && ip != IP_CUT) u = (t - (float)kf[i].frame) / (float)(kf[i + 1].frame - kf[i].frame);
+    if (i + 1 < nkf && ip != IP_CUT) u = seg_u(t, kf[i].frame, kf[i + 1].frame);
     i0 = i > 0 ? i - 1 : i;
     i2 = i + 1 < nkf ? i + 1 : i;
     i3 = i + 2 < nkf ? i + 2 : i2;
@@ -975,11 +1061,14 @@ static int message_visible(void) { return ed.msg[0] && (int)(ed.msg_until - now_
    own PlayBackThisFrame (u = 1, the address advances). */
 static int g_div = 1, g_cnt;
 static void editor_camera(void);
+static const float SPEED_F[5] = { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f };
+static float sm_clk, sm_u;                 /* smooth: clock (ms, g_ct scale); share of frame c shown */
+static u32 sm_last;
 
 static void set_speed(int sp)
 {
     ed.speed = sp;
-    g_div = SPEED_DIV[sp];
+    g_div = g_smooth ? 1 : SPEED_DIV[sp];
     g_cnt = 0;
 }
 
@@ -1010,6 +1099,7 @@ static void seek(int f)
         window_goto(f);
         call_playback();
         set_speed(ed.speed);
+        sm_u = 0; sm_clk = g_ct[f]; sm_last = now_ms();
         return;
     }
     if (cur_index() != f) {               /* not simply the next frame */
@@ -1024,6 +1114,7 @@ static void seek(int f)
         call_playback();
     }
     set_speed(ed.speed);
+    sm_u = 0; sm_clk = g_ct[f]; sm_last = now_ms();
 }
 
 static int shown_frame(void)
@@ -1040,7 +1131,7 @@ static float playback_t(void)
     int c = cur_index();
     float t;
     if (c < 0) return ed.t;
-    t = (float)(c - 1) + (g_div > 1 ? (float)g_cnt / (float)g_div : 0.0f);
+    t = (float)(c - 1) + (g_smooth ? sm_u : g_div > 1 ? (float)g_cnt / (float)g_div : 0.0f);
     return fclamp(t, 0, (float)(nfr - 1));
 }
 
@@ -1096,7 +1187,7 @@ static int env_seg(int tr, float t, int *i0, float *u)
     *i0 = i;
     *u = 0;
     if (i + 1 < n && ek[tr][i].cut != IP_CUT)
-        *u = ease(ek[tr][i].cut, (t - (float)ek[tr][i].frame) / (float)(ek[tr][i + 1].frame - ek[tr][i].frame));
+        *u = ease(ek[tr][i].cut, seg_u(t, ek[tr][i].frame, ek[tr][i + 1].frame));
     return 1;
 }
 
@@ -3635,10 +3726,40 @@ static int hold_one(int f, float u)
 }
 static void hold_frame(int c)
 {
+    float u = g_smooth ? sm_u : g_div > 1 ? (float)g_cnt / (float)g_div : 0.0f;
     if (c <= 0) return;
     if (!g_players_ok) find_players();
     if (!hold_one(c - 1, 1.0f)) return;
-    if (g_div > 1 && g_cnt > 0 && c < nfr) hold_one(c, (float)g_cnt / (float)g_div);
+    if (u > 0 && c < nfr) hold_one(c, u);
+}
+
+/* smooth playback to clock time clk: frames up to the one at clk played
+   completely, then the rest of the way to the next frame blended on a copy
+   of the playback address (cumulative: x += (next - x) * b) */
+static void smooth_to(float clk)
+{
+    int lo = 0, hi = nfr - 1, i, c, lim = ed.limit < nfr ? ed.limit : nfr - 1, guard = 0;
+    float u = 0;
+    if (nfr <= 0) return;
+    while (lo < hi) { int m = (lo + hi + 1) / 2; if (g_ct[m] <= clk) lo = m; else hi = m - 1; }
+    i = lo;
+    if (i + 1 < nfr && g_ct[i + 1] > g_ct[i]) u = fclamp((clk - g_ct[i]) / (g_ct[i + 1] - g_ct[i]), 0.0f, 0.999f);
+    if (i >= lim) { i = lim; u = 0; ed.paused = 1; sm_clk = g_ct[lim]; }
+    while (G8(A_MODE) == 1 && guard++ < 64) {
+        c = cur_index();
+        if (g_win && c >= 0 && c < nfr && w1 < nfr && c >= w1 - 2) { window_goto(c); c = cur_index(); }
+        if (c < 0 || c > i || c >= nfr) break;
+        ((vfn)orig_playback)();
+        sm_u = 0;
+    }
+    c = cur_index();
+    if (c == i + 1 && i + 1 < nfr && u > sm_u + 1e-4f && G8(A_MODE) == 1) {
+        u32 a[3];
+        a[0] = G32(A_PB_OFF); a[1] = G32(A_PB_BASE); a[2] = G8(A_PB_SLOT);
+        ((InterpFn)F_INTERP)(a, (u - sm_u) / (1.0f - sm_u), 0);
+        sm_u = u;
+    }
+    editor_camera();
 }
 
 static void __cdecl hk_playback(void)
@@ -3652,12 +3773,22 @@ static void __cdecl hk_playback(void)
     if (ed.need_step) {
         ed.need_step = 0;
         if (c < nfr) { g_div = 1; g_cnt = 0; call_playback(); set_speed(ed.speed); }
+        sm_u = 0; c = cur_index(); if (c > 0 && c <= nfr) sm_clk = g_ct[c - 1]; sm_last = now_ms();
         return;
     }
     /* never let the game reach the end of the data: it would finish playback.
        With slow motion the game also reads the frame after the current one. */
     if (c >= nfr || (g_div > 1 && c >= nfr - 1) || c > ed.limit) ed.paused = 1;
-    if (ed.paused) { hold_frame(c); editor_camera(); return; }
+    if (ed.paused) { hold_frame(c); editor_camera(); sm_last = now_ms(); return; }
+    if (g_smooth) {
+        u32 now = now_ms();
+        float dtm = (float)(int)(now - sm_last);
+        sm_last = now;
+        sm_clk += fclamp(dtm, 0.0f, 100.0f) * SPEED_F[ed.speed];
+        smooth_to(sm_clk);
+        if (g_diag_frames > 0) { if (!g_players_ok) find_players(); diag_players(); }
+        return;
+    }
     for (i = 0; i < SPEED_REP[ed.speed]; i++) {
         c = cur_index();
         if (g_win && c >= 0 && c < nfr && w1 < nfr && c >= w1 - 2) { window_goto(c); c = cur_index(); }
@@ -4287,6 +4418,7 @@ __declspec(dllexport) int __cdecl RE_Init(void)
         if (gmf && gpi && (n = (int)gmf(0, ini, 260)) > 0 && n < 260) {
             while (n > 0 && ini[n - 1] != '\\' && ini[n - 1] != '/') n--;
             sput(ini + n, "CLEO\\ReplayEditor.ini");
+            g_smooth = gpi("Playback", "SMOOTH", 1, ini) != 0;
             v = (int)gpi("Display", "FONT_SCALE", 60, ini);
             if (v < 40) v = 40;
             if (v > 150) v = 150;
