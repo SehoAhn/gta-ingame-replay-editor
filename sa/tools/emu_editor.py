@@ -1279,6 +1279,24 @@ check(("FRAME %d" % kfr) in sel, "camera key restored on the same main moment: %
 check("FOLLOW & LOOK AT PLAYER (SUB 1)" in sel, "the key's target SUB 1 is saved / loaded: %s" % sel)
 frs = slot_frames()
 check(not merged_ok(frs) and len(set(r[1] for fr in frs for t, r, _b in fr if t == 4)) >= 2, "reopened: merged frames, two players")
+# a start mark inside the project: opening it refills the window before the mark; the window's
+# first frame (PED_HEADERs, deletes) .. the mark are played, not jumped over (main player missing)
+for _ in range(3): frame([0x26]); frame()
+frame([0x24]); frame()
+for _ in range(5): frame([0x10, 0x27]); frame([0x10])
+f_in = shown()
+frame([ord('I')]); frame(); frame([0x76]); frame()
+exit_ed()
+state["timers"] = []
+open_from_menu(0, SUBP)
+frs_in = slot_frames()
+win_times = [struct.unpack_from("<I", r, 4)[0] for fr in frs_in for t, r, _b in fr if t == 9]
+played = [t for t in state["timers"] if t in win_times]
+fr_slot_of = [fr[0][2] for fr in frs_in]
+k0 = win_times.index(played[0]) if played else -1
+check(shown() == f_in and played and win_times[k0:k0 + len(played)] == played and (k0 == 0 or fr_slot_of[k0 - 1] != fr_slot_of[k0]),
+      "opened at the start mark %d: played from the first frame of its slot (%d frames, headers there)" % (f_in, len(played)))
+frame([0x10, ord('I')]); frame([0x10]); frame([0x76]); frame()        # start mark cleared again, saved
 # remove: Del twice on the SUB track
 for _ in range(3): frame([0x28]); frame()
 frame([0x2E]); frame()

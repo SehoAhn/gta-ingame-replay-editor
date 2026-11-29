@@ -289,6 +289,8 @@ static char *tput(char *d, u32 ms)   /* mm:ss.cc */
 }
 
 #define FIRST_CALL(nm) do { static int f_; if (!f_) { f_ = 1; logs("first call: " nm); } } while (0)
+static int g_diag_peds, g_diag_frames;      /* diagnostics: player creation / main player during the first frames */
+static void diag_players(void);
 static void logs(const char *s)
 {
     u32 w;
@@ -1580,10 +1582,26 @@ static void window_goto(int f)
 {
     if (f < 0) f = 0;
     if (f >= nfr) f = nfr - 1;
+    int refilled = 0;
     if (f < w0 || (f >= w1 - 1 && w1 < nfr)) {
         fill_window(f > 30 ? f - 30 : 0);         /* keep a few frames behind for stepping back */
         if (f >= w1 - 1 && w1 < nfr) fill_window(f);
         if (G8(A_MODE) == 1) ((vfn)F_STREAM_ALL)();
+        refilled = 1;
+    }
+    /* the first frame of every slot carries the PED_HEADERs (and the window's
+       first frame the DELETED packets of subs out of range): jumping into the
+       middle of a slot skips them - the main player was missing until the next
+       slot. Like the direct seek: play from the slot's first frame to f - 1. */
+    if (refilled || cur_index() != f) {
+        int g = f, i;
+        while (g > w0 && lw_slot[g - 1] == lw_slot[f]) g--;
+        if (g < f) {
+            G8(A_PB_SLOT) = lw_slot[g];
+            G32(A_PB_OFF) = lw_off[g];
+            GPTR(A_PB_BASE) = game_slot(lw_slot[g]);
+            for (i = g; i < f && G8(A_MODE) == 1; i++) ((vfn)orig_playback)();
+        }
     }
     G8(A_PB_SLOT) = lw_slot[f];
     G32(A_PB_OFF) = lw_off[f];
@@ -1675,6 +1693,7 @@ static int start_window(void)
     float z = 0.0f;
     if (!fill_window(0)) return 0;
     fade_off(1);
+    g_diag_peds = 0; g_diag_frames = 0;           /* diagnostics off (60 / 300 to log player creation) */
     ((TrigFn)F_TRIGGER)(0, z, z, z, 0);
     fade_off(0);
     if (G8(A_MODE) == 1) build_pool_maps();
@@ -3647,6 +3666,7 @@ static void __cdecl hk_playback(void)
     }
     c = cur_index();
     if (c >= nfr || c > ed.limit) ed.paused = 1;
+    if (g_diag_frames > 0) { if (!g_players_ok) find_players(); diag_players(); }
 }
 
 static void __cdecl hk_lookaround(void)
@@ -4153,11 +4173,47 @@ static void __fastcall hk_menuproc(void *mm, void *edx)
    there (it exists). The CLOTHES packet right after the header is passed. */
 #define SITE_NEWPED 0x45FC60
 static u32 orig_newped;
+static int g_diag_peds;                   /* diagnostics: PED_HEADER creations left to log */
 static int __cdecl hk_newped(u8 *pkt, int b, u8 *clothes)
 {
+    int r, slot;
+    u8 *before = 0;
     if (!clothes && pkt && pkt[4] == 0 && pkt[8] == 19) clothes = pkt + 8;
     if (!clothes && pkt && pkt[4] == 0) { logs("player PED_HEADER without CLOTHES: skipped"); return 0; }
-    return ((int (__cdecl *)(u8 *, int, u8 *))orig_newped)(pkt, b, clothes);
+    slot = pkt ? ((int *)0x97F838)[pkt[1]] : -1;
+    if (g_diag_peds > 0 && slot >= 0) before = *(u8 **)0xB74490 ? ((((u8 *)(*(u32 **)0xB74490)[1])[slot] & 0x80) ? 0 : (u8 *)(*(u32 **)0xB74490)[0] + slot * 0x7C4) : 0;
+    r = ((int (__cdecl *)(u8 *, int, u8 *))orig_newped)(pkt, b, clothes);
+    if (g_diag_peds > 0 && pkt) {
+        char line[200], *e = sput(line, "diag PED_HEADER idx ");
+        g_diag_peds--;
+        e = iput(e, pkt[1], 0); e = sput(e, " slot "); e = iput(e, slot, 0);
+        e = sput(e, " type "); e = iput(e, pkt[4], 0); e = sput(e, " model "); e = iput(e, *(short *)(pkt + 2), 0);
+        e = sput(e, clothes ? " clothes" : " -"); e = sput(e, " existed "); e = hput(e, (u32)before);
+        e = sput(e, " -> "); e = hput(e, (u32)r); e = sput(e, "  t "); e = iput(e, (int)G32(0xB7CB84), 0);
+        e = sput(e, " frame "); iput(e, shown_frame(), 0);
+        logs(line);
+    }
+    return r;
+}
+
+/* diagnostics: the main player's entity during the first frames of a playback */
+static int g_diag_frames;
+static void diag_players(void)
+{
+    char line[300], *e;
+    int i, n = 0;
+    if (g_diag_frames <= 0 || (g_diag_frames-- % 15) != 0) return;
+    e = sput(line, "diag frame "); e = iput(e, shown_frame(), 0); e = sput(e, " players:");
+    for (i = 0; i < 256 && n < 6; i++) if (is_player[i]) {
+        int slot = ((int *)0x97F838)[i];
+        u32 *pool = *(u32 **)0xB74490;
+        u8 *ped = slot >= 0 && pool && !(((u8 *)pool[1])[slot] & 0x80) ? (u8 *)pool[0] + slot * 0x7C4 : 0;
+        e = sput(e, " idx "); e = iput(e, i, 0); e = sput(e, "/slot "); e = iput(e, slot, 0);
+        e = sput(e, " ped "); e = hput(e, (u32)ped);
+        if (ped) { e = sput(e, " rw "); e = hput(e, *(u32 *)(ped + 0x18)); e = sput(e, " z "); e = iput(e, (int)(*(u32 *)(ped + 0x14) ? ((float *)(*(u8 **)(ped + 0x14) + 0x30))[2] : 0), 0); }
+        n++;
+    }
+    logs(line);
 }
 
 static u32 orig_rwterm;
