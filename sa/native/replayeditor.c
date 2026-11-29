@@ -2280,7 +2280,11 @@ static void exit_editor(void)
      calls SetEditableMaterials(clump) 0x4C8430 (at 0x6D662B), which reads the
      table: for a sub vehicle those 4 table entries hold the sub's colours
      during that call.
-   - <model>.dff: (P5b)
+   - <model>.dff: a copy of the model info in a free model number whose clump
+     is read from Looks\SUBn by the game's CFileLoader::LoadClumpFile 0x5372D0
+     (with the model's txd current, like CStreaming::ConvertBufferToObject
+     0x40C6B0): it reads the clump (vehicles with the common vehicle txd) and
+     calls the copy's SetClump; the sub's packets use the copy's number.
    player.bmp / particle.cfg (Vice City) do not exist in San Andreas. */
 #define LOOKS_BASE       "CLEO\\ReplayEditor\\Looks\\SUB"   /* + n + "\\" */
 #define A_CARCOLS        0xB4E480          /* CRGBA ms_vehicleColourTable[128] */
@@ -2424,12 +2428,166 @@ static void __cdecl hk_editmat(u8 *clump)
         for (i = 3; i >= 0; i--) memcpy(tab + (G8(A_CURCOL + i) & 127) * 4, save[i], 4);
 }
 
-/* ---- <model>.dff copies: P5b (none yet; the remap / clean-up hooks keep working) */
+/* ---- <model>.dff: model info copies. CBaseModelInfo: vtable +0 (GetModelType
+   +0x10, DeleteRwObject +0x20), refs +8, txd slot +0xA, flags +0x12, RwObject
+   +0x1C; pointers 0xA9B0C8[20000]; CStreamingInfo 0x8E4CC0 + id * 0x14
+   (cd size +0xC, load state +0x10, 1 = loaded). Model type 6 vehicle, 7 ped. */
+#define A_MODELINFO      0xA9B0C8
+#define NUM_MODELS       20000
+#define A_STREAMINFO     0x8E4CC0
+#define SI_STATE(id)     G8(A_STREAMINFO + (id) * 0x14 + 0x10)
+#define SI_CDSIZE(id)    G32(A_STREAMINFO + (id) * 0x14 + 0xC)
+#define F_GET_MODELINFO  0x4C5940          /* CBaseModelInfo *GetModelInfo(const char *, int *) */
+#define F_REQUEST_MODEL  0x4087E0          /* (id, flags) */
+#define F_LOAD_REQUESTED 0x40EA10          /* (bool) */
+#define F_TXD_PUSH       0x7316A0
+#define F_TXD_POP        0x7316B0
+#define F_TXD_SETCUR     0x7319C0
+#define F_TXD_ADDREF     0x731A00
+#define F_TXD_REMREF     0x731A70          /* RemoveRefWithoutDelete */
+#define F_LOAD_CLUMP     0x5372D0          /* CFileLoader::LoadClumpFile(RwStream *, id) */
+#define F_CLUMP_DESTROY  0x74A310
+typedef void (__cdecl *VFnc)(void);
+typedef void (__cdecl *I1cFn)(int);
+typedef void (__cdecl *I2cFn)(int, int);
 typedef struct { char name[64]; u32 size, t0, t1; int orig, clone, ready, sub; } LookDff;
 #define MAXDFF 32
 static LookDff lk_dff[MAXDFF];
 static int nlk_dff;
-static void dff_unregister(void) {}
+static u8 clone_mem[MAXDFF][0x400];
+
+static int name_eq(const char *a, const char *b, int n)     /* case-insensitive, b may end with '.' */
+{
+    int k;
+    for (k = 0; k < n; k++) {
+        char x = a[k], y = b[k];
+        if (y == '.') y = 0;
+        if ((x | 0x20) != (y | 0x20) && !(x == 0 && y == 0)) return 0;
+        if (!x) return 1;
+    }
+    return 1;
+}
+
+static int mi_type(u8 *info)
+{
+    u32 fn = (*(u32 **)info)[4];
+    char r;
+    __asm {
+        mov ecx, info
+        call fn
+        mov r, al
+    }
+    return (u8)r;
+}
+
+static int find_model(const char *fname)                   /* "nrg500.dff" -> its model number */
+{
+    char stem[64];
+    int i, id = -1;
+    for (i = 0; i < 63 && fname[i] && fname[i] != '.'; i++) stem[i] = fname[i];
+    stem[i] = 0;
+    if (!((u8 *(__cdecl *)(const char *, int *))F_GET_MODELINFO)(stem, &id)) return -1;
+    return id >= 0 && id < NUM_MODELS ? id : -1;
+}
+
+static int free_model_id(void)
+{
+    u8 **mi = (u8 **)A_MODELINFO;
+    int id, i;
+    for (id = NUM_MODELS - 1; id > 1000; id--) {
+        if (mi[id] || SI_STATE(id) || SI_CDSIZE(id)) continue;
+        for (i = 0; i < nlk_dff && lk_dff[i].clone != id; i++) {}
+        if (i == nlk_dff) return id;
+    }
+    return -1;
+}
+
+/* the copies leave the model list once no entity can use them (playback
+   over, game exit): vehicles through the copy's DeleteRwObject (its own
+   clump + vehicle structure), peds only the clump (the hit col model is shared) */
+static void dff_unregister(void)
+{
+    u8 **mi = (u8 **)A_MODELINFO;
+    int i;
+    for (i = 0; i < nlk_dff; i++) {
+        u8 *info = clone_mem[i];
+        if (lk_dff[i].clone <= 0) continue;
+        if (lk_dff[i].ready && *(u8 **)(info + 0x1C)) {
+            if (mi_type(info) == 6) {
+                u32 fn = (*(u32 **)info)[8];
+                __asm {
+                    mov ecx, info
+                    call fn
+                }
+            } else ((RwP1Fn)F_CLUMP_DESTROY)(*(u8 **)(info + 0x1C));
+            *(u8 **)(info + 0x1C) = 0;
+        }
+        lk_dff[i].ready = 0;
+        if (mi[lk_dff[i].clone] == info) mi[lk_dff[i].clone] = 0;
+        SI_STATE(lk_dff[i].clone) = 0;
+    }
+}
+
+/* one Looks\SUBn\<model>.dff (sub k); returns the copy's index in lk_dff, -1 = none */
+static int same_ci(const char *a, const char *b);
+static int load_dff(int k, const char *fname, u32 sz, u32 t0, u32 t1)
+{
+    static char path[300];
+    char line[160];
+    LookDff *L = 0;
+    u8 **mi = (u8 **)A_MODELINFO, *st, *info;
+    int i, orig, type, ok, txd;
+    for (i = 0; i < nlk_dff; i++) if (lk_dff[i].sub == k && same_ci(lk_dff[i].name, fname)) { L = &lk_dff[i]; break; }   /* the same file: its copy again */
+    if (L && L->clone > 0 && L->ready && SI_STATE(L->clone) == 1 && mi[L->clone] == clone_mem[L - lk_dff]) return (int)(L - lk_dff);
+    orig = find_model(fname);
+    if (orig < 0) { sput(sput(line, "looks: no model named like "), fname); logs(line); return -1; }
+    if (orig == 0) { sput(sput(line, "looks: the player model (CJ) has no .dff in San Andreas, skipped: "), fname); logs(line); return -1; }
+    type = mi_type(mi[orig]);
+    if (type != 6 && type != 7) { sput(sput(line, "looks: not a vehicle / ped model: "), fname); logs(line); return -1; }
+    if (!L) {
+        if (nlk_dff >= MAXDFF) return -1;
+        L = &lk_dff[nlk_dff++];
+        scopy(L->name, fname, sizeof(L->name));
+        L->sub = k;
+        L->clone = free_model_id();
+        if (L->clone < 0) { logs("looks: no free model number"); nlk_dff--; return -1; }
+        L->ready = 0;
+    }
+    L->orig = orig; L->size = sz; L->t0 = t0; L->t1 = t1;
+    if (SI_STATE(orig) != 1) {                                       /* model + txd needed for the textures */
+        ((I2cFn)F_REQUEST_MODEL)(orig, 0);
+        ((I1cFn)F_LOAD_REQUESTED)(0);
+    }
+    if (SI_STATE(orig) != 1) { sput(sput(line, "looks: model not loaded: "), fname); logs(line); return -1; }
+    L->ready = 0;
+    info = clone_mem[L - lk_dff];
+    memcpy(info, mi[orig], type == 6 ? 0x308 : 0x44);
+    *(u8 **)(info + 0x1C) = 0;                                       /* no clump yet */
+    *(u16 *)(info + 8) = 1000;                                       /* never "unused" */
+    mi[L->clone] = info;
+    txd = *(short *)(info + 0xA);
+    looks_path(path, k, fname);
+    st = ((StreamOpenFn)F_STREAM_OPEN)(2, 1, path);
+    ok = 0;
+    if (st) {
+        ((VFnc)F_TXD_PUSH)();
+        ((I1cFn)F_TXD_ADDREF)(txd);
+        ((I1cFn)F_TXD_SETCUR)(txd);
+        ok = ((char (__cdecl *)(u8 *, int))F_LOAD_CLUMP)(st, L->clone) && *(u8 **)(info + 0x1C);
+        ((I1cFn)F_TXD_REMREF)(txd);
+        ((VFnc)F_TXD_POP)();
+        ((StreamCloseFn)F_STREAM_CLOSE)(st, 0);
+    }
+    if (!ok) { mi[L->clone] = 0; sput(sput(line, "looks: could not read "), fname); logs(line); return -1; }
+    SI_STATE(L->clone) = 1;
+    L->ready = 1;
+    {
+        char *e = sput(line, "looks SUB"); *e++ = (char)('1' + k); e = sput(e, ": "); e = sput(e, fname);
+        e = sput(e, " -> model "); e = iput(e, L->clone, 0); e = sput(e, " (copy of "); e = iput(e, orig, 0); sput(e, ")");
+        logs(line);
+    }
+    return (int)(L - lk_dff);
+}
 
 static u8 *load_txd(const char *path)
 {
@@ -2498,6 +2656,21 @@ static void looks_load_one(int k)
                 while (l && l != head && S->ntex < 256 && guard++ < 4096) { S->tex[S->ntex++] = l - 8; l = *(u8 **)l; }
                 looks_add_desc(S, nm);
                 looks_any = 1;
+            }
+        } while (pFindNextFileA(fh, fd));
+        pFindClose(fh);
+    }
+    /* .dff files: model copies */
+    fh = pFindFirstFileA(looks_path(path, k, "*.dff"), fd);
+    if (fh != (void *)-1 && fh) {
+        do {
+            const char *nm = (const char *)(fd + 44);
+            int d;
+            if (*(u32 *)fd & 0x10 || slen(nm) >= 60 || S->ndff >= 16) continue;
+            d = load_dff(k, nm, *(u32 *)(fd + 32), *(u32 *)(fd + 20), *(u32 *)(fd + 24));
+            if (d >= 0) {
+                S->dff_orig[S->ndff] = lk_dff[d].orig; S->dff_clone[S->ndff++] = lk_dff[d].clone;
+                looks_add_desc(S, nm);
             }
         } while (pFindNextFileA(fh, fd));
         pFindClose(fh);

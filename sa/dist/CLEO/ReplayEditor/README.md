@@ -15,7 +15,6 @@ Made by BigSmoke from [gtastunting.net](https://gtastunting.net).
 
 Requirements: GTA San Andreas **1.0 US** executable, CLEO 4 (with `IniFiles.cleo`).
 
-> San Andreas port in progress: `<model>.dff` in the SUB looks folders is not available yet (`.txd` and `carcols.dat` are).
 The mod writes a log to `CLEO\ReplayEditor\ReplayEditor.log`.
 
 ## Workflow
@@ -168,11 +167,11 @@ The files are not saved in the `.prj`, so changing the folder changes the look o
 |---|---|
 | `<model>.txd` (e.g. `nrg500.txd`, or a clothes txd for the sub CJ) | Textures of the sub replay's vehicles / peds: every texture with the same name as one in the file is replaced |
 | `carcols.dat` | Only the `col` section (the colour list) is used: the sub vehicles' recorded colour numbers (0, 1, 2 … in the game's list) show the colours of this list instead |
-| `<model>.dff` | (not yet in the San Andreas version) |
+| `<model>.dff` (e.g. `nrg500.dff`, `wmybmx.dff`) | Model of the sub replay's vehicle / ped: the sub uses its own copy of the model (in a free model number), the main replay keeps the normal one. The textures come from the model's own txd (and `<model>.txd` in the folder) |
 
 The status line of a SUB track lists its files in use (`LOOKS: ...`). Notes:
 - Textures are swapped every time the game draws a part of a sub vehicle / ped, including the transparent parts drawn later.
-- A sub CJ already wears the clothes recorded in its replay (each sub player keeps its own clothes).
+- A sub CJ already wears the clothes recorded in its replay (each sub player keeps its own clothes); the player model has no `.dff` in San Andreas (it is built from the clothes), so `player.dff` is skipped.
 - `carcols.dat`: up to 128 colours per sub; colour numbers beyond the list keep the game's colour.
 - `player.bmp` and `particle.cfg` of the Vice City version do not exist in San Andreas.
 - `ReplayEditor.log` lists what was loaded (`looks SUBn: ...` lines).

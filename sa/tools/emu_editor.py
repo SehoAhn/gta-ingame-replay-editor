@@ -154,8 +154,13 @@ uc.mem_write(0x7491C0, bytes.fromhex("568b742408"))
 stub("AtomBody", 0x7491C5); uc.mem_write(0x7491C5, bytes.fromhex("5ec3"))
 # CVehicle::SetupRender: call SetEditableMaterials 0x4C8430 (cdecl clump) at 0x6D662B
 call_rel(0x6D662B, 0x4C8430); stub("EditMat", 0x4C8430)
-for n, a in (("StreamOpen", 0x7ECEF0), ("StreamFind", 0x7ED2D0), ("TxdRead", 0x730FC0), ("StreamClose", 0x7ECE20)):
+for n, a in (("StreamOpen", 0x7ECEF0), ("StreamFind", 0x7ED2D0), ("TxdRead", 0x730FC0), ("StreamClose", 0x7ECE20),
+             ("GetModelInfo", 0x4C5940), ("RequestModel", 0x4087E0), ("LoadRequested", 0x40EA10),
+             ("TxdPush", 0x7316A0), ("TxdPop", 0x7316B0), ("TxdSetCur", 0x7319C0), ("TxdAddRef", 0x731A00),
+             ("TxdRemRef", 0x731A70), ("LoadClump", 0x5372D0), ("ClumpDestroy", 0x74A310)):
     stub(n, a)
+uc.mem_write(0x38D480, b"\xB0\x06\xC3")                    # fake vehicle model info: GetModelType -> 6
+MI_DELETE = stub("MiDelete")                              # its DeleteRwObject (thiscall)
 # CGame::Process: call CMenuManager::Process 0x57B440 (thiscall, no args) at 0x53BF44
 call_rel(0x53BF44, 0x57B440); uc.mem_write(0x57B440, b"\xC3")
 stub("StdCam", 0x45C440)
@@ -381,6 +386,14 @@ def on_code(u, addr, size, _):
         ret = 0x388F00 if key in FS else 0; state["txd_open"] = nm
     elif name == "StreamFind": ret = 1
     elif name == "TxdRead": ret = FAKE_TXD
+    elif name == "GetModelInfo":
+        nm = read_cstr(arg(0)); mid = DFF_MODELS.get(nm.lower())
+        if mid is not None: wr32(arg(1), mid)
+        ret = rd32(0xA9B0C8 + 4 * mid) if mid is not None else 0; state["getmi"] = nm
+    elif name == "TxdSetCur": state["txdcur"] = arg(0)
+    elif name == "LoadClump":                                # reads the clump, the copy's SetClump
+        mi = rd32(0xA9B0C8 + 4 * arg(1)); wr32(mi + 0x1C, 0x38D800); state["loadclump"] = (arg(0), arg(1), state.get("txdcur")); ret = 1
+    elif name == "MiDelete": state["mi_deleted"] = u.reg_read(UC_X86_REG_ECX); wr32(u.reg_read(UC_X86_REG_ECX) + 0x1C, 0)
     elif name == "StdCam":   # game: playback + player in a vehicle + look-around idle -> 1
         ret = 1 if rd8(MODE) != 1 or rd32(0x97FAD0) == 0 else 0
     elif name == "PlayFromHD": play_from_hd()
@@ -1380,7 +1393,46 @@ t = setup_render(0x38C000, [0, 1, 5, 0])
 check(t and t[0:8] == game_tab[0:8], "other vehicles: the game's colours")
 uc.mem_write(0x00384400 + slot, b"\x80")
 del FS[("root", LOOKS + "pcj600.txd")]; del FS[("root", LOOKS + "carcols.dat")]
+# <model>.dff: a model info copy in a free number, the sub's packets use it
+sub_models = sorted(set(struct.unpack_from("<h", r, 0x1A)[0] for fr in frs for t, r, _b in fr if t in VEHT and r[1] in sub_v))
+VM = sub_models[0]
+DFF_MODELS = {"subcar": VM}
+FAKE_MI, VT = 0x38D000, 0x38D400
+wr32(FAKE_MI, VT); wr32(VT + 0x10, 0x38D480); wr32(VT + 0x20, MI_DELETE)
+uc.mem_write(FAKE_MI + 4, b"\x11" * 0x300); wr32(FAKE_MI, VT); struct.pack_into("<h", bytearray(2), 0, 0)
+uc.mem_write(FAKE_MI + 0xA, struct.pack("<h", 1234)); wr32(FAKE_MI + 0x1C, 0x38DF00)
+wr32(0xA9B0C8 + 4 * VM, FAKE_MI); uc.mem_write(0x8E4CC0 + VM * 0x14 + 0x10, b"\x01")
+FS[("root", LOOKS + "subcar.dff")] = bytearray(b"dff"); touch(("root", LOOKS + "subcar.dff"))
 exit_ed(); frame([0x75]); frame()
+for _ in range(10): frame()
+open_from_menu(0, "replay.rep")
+frame([ord('N')]); frame(); pick_rep("old.rep")
+lg = bytes(FS.get(("root", "CLEO\\ReplayEditor\\ReplayEditor.log"), b"")).decode("latin-1")
+cl = [l for l in lg.splitlines() if "subcar.dff -> model" in l]
+CLONE = int(cl[-1].split("-> model ")[1].split()[0]) if cl else -1
+cmi = rd32(0xA9B0C8 + 4 * CLONE) if CLONE > 0 else 0
+check(CLONE > 1000 and cmi and cmi != FAKE_MI and rd32(cmi) == VT and rd32(cmi + 0x1C) == 0x38D800
+      and rd8(0x8E4CC0 + CLONE * 0x14 + 0x10) == 1 and struct.unpack("<H", bytes(uc.mem_read(cmi + 8, 2)))[0] == 1000,
+      "subcar.dff: copy of model %d in free number %d, its clump read, marked loaded (%s)" % (VM, CLONE, cl[-1:] ))
+check(state.get("loadclump", (0, 0, 0))[1:] == (CLONE, 1234) and rd32(FAKE_MI + 0x1C) == 0x38DF00,
+      "the clump is read by LoadClumpFile with the model's txd current; the original keeps its clump %s" % (state.get("loadclump"),))
+frs = slot_frames()
+sm = set(struct.unpack_from("<h", r, 0x1A)[0] for fr in frs for t, r, _b in fr if t in VEHT and r[1] in sub_v)
+mm = set(struct.unpack_from("<h", r, 0x1A)[0] for fr in frs for t, r, _b in fr if t in VEHT and r[1] in main_v)
+check(CLONE in sm and VM not in sm and (VM in mm or not mm), "sub vehicles use the copy (%s), main vehicles keep %d (%s)" % (sorted(sm), VM, sorted(mm)))
+check("subcar.dff" in hudline("START"), "status lists subcar.dff: %s" % hudline("START"))
+exit_ed(); frame([0x75]); frame()
+check(state.get("mi_deleted") == cmi and rd32(0xA9B0C8 + 4 * CLONE) == 0 and rd8(0x8E4CC0 + CLONE * 0x14 + 0x10) == 0,
+      "editor closed: the copy's RW objects deleted, its model number free again")
+for _ in range(10): frame()
+open_from_menu(0, "replay.rep")
+frame([ord('N')]); frame(); pick_rep("old.rep")
+lg = bytes(FS.get(("root", "CLEO\ReplayEditor\ReplayEditor.log"), b"")).decode("latin-1")
+cl2 = [l for l in lg.splitlines() if "subcar.dff -> model" in l]
+check(len(cl2) == 2 and cl2[-1] == cl[-1], "opened again: the same model copy number is used (%s)" % cl2[-1:])
+exit_ed(); frame([0x75]); frame()
+del FS[("root", LOOKS + "subcar.dff")]
+wr32(0xA9B0C8 + 4 * VM, 0); uc.mem_write(0x8E4CC0 + VM * 0x14 + 0x10, b"\x00")
 for _ in range(10): frame()
 
 
