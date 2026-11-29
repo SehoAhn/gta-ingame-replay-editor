@@ -1271,7 +1271,7 @@ exit_ed(); frame([0x75]); frame()                          # unsaved -> second F
 # PLAY of the project with the sub
 open_from_menu(1, SUBP)
 nplay, pls = 0, set()
-while rd8(MODE) == 1 and nplay < 2000:
+while rd8(MODE) == 1 and nplay < n_early + 300:
     if nplay % 50 == 0:
         for fr in slot_frames(): pls.update(r[1] for t, r, _b in fr if t == 4)
     nplay += 1; frame()

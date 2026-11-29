@@ -5,6 +5,9 @@ re-shoot the camera, trim the start and end, and save the result as a project fi
 
 Made by BigSmoke from [gtastunting.net](https://gtastunting.net).
 
+This is the San Andreas version of the Vice City Replay Editor v1.03, with the same features (except the two
+Vice City-only SUB looks files, see below).
+
 ## Installation
 
 | File | Location |
@@ -13,7 +16,8 @@ Made by BigSmoke from [gtastunting.net](https://gtastunting.net).
 | `ReplayEditor.ini` | `GTA San Andreas\CLEO\` |
 | `ReplayEditor.dll` | `GTA San Andreas\CLEO\ReplayEditor\` |
 
-Requirements: GTA San Andreas **1.0 US** executable, CLEO 4 (with `IniFiles.cleo`).
+Requirements: GTA San Andreas **1.0 US** executable, CLEO 4 (tested with 4.4.3; `IniFiles.cleo` is needed).
+Single player only.
 
 The mod writes a log to `CLEO\ReplayEditor\ReplayEditor.log`.
 
@@ -126,7 +130,7 @@ Each keyframe sets how the camera moves from it to the next keyframe:
 | CUT | Holds this keyframe, then jumps to the next one |
 
 The easing types also apply to the direction, roll and field of view. On the CAMERA lane, segments other than SMOOTH have a
-thin speed bar (bright = fast, dark = slow). Projects from older versions open unchanged (SMOOTH / CUT).
+thin speed bar (bright = fast, dark = slow).
 
 ### Weather / time tracks
 
@@ -154,7 +158,8 @@ thin speed bar (bright = fast, dark = slow). Projects from older versions open u
 - Outside its range, the sub player and its vehicles are not shown.
 - The sub replay is saved inside the `.prj` (like the main replay); F6 → PLAY REPLAY of the `.prj` plays both.
 - Both replays should be recorded in the same area: the camera and the streaming of the world follow the main replay.
-- Projects with a sub replay are saved in the new project format (v5), which older versions of this mod cannot open.
+- All vehicle kinds can be in a sub replay (cars, bikes, BMX, helicopters, planes, trains). A sub player is its own CJ
+  and wears the clothes recorded in its replay.
 
 #### SUB looks — a different appearance for each sub replay
 
@@ -218,20 +223,20 @@ keys you set; this README uses the defaults F6 / F7 / F8.
 The `[Playback]` options apply to all replay playback (including stock F1/F3).
 With `LOOKAROUND_AUTO_RETURN=0`, moving the mouse even slightly during playback keeps the
 look-around camera until that playback ends, so leave the mouse alone or set `LOOKAROUND=0`
-when checking an edited camera.
+when checking an edited camera. As in the stock game, there is no look-around camera while the
+recorded player is in a vehicle.
 
 ## Notes
 
 - Opening a replay file overwrites the gameplay recorded so far (for F1), just like stock F3.
 - You can open a replay during a mission, but only after a warning and a second Enter press.
   The game state is restored when the replay ends, but mission scripts may break.
-- Large replays with more than 8 buffers saved by mods such as "replay longer" (e.g. 6.4 MB / 64 buffers) can also be opened and played.
+- Large replays with more than 8 buffers saved by mods that make the replay longer can also be opened and played.
   The game has only 8 replay buffers, so the mod keeps the whole file in memory, fills the game buffers with the section around
   the current position, and keeps swapping sections during playback and seeking (such files are also played this way from F6 → PLAY).
-  The replay longer mod itself does not need to be installed.
+  Such a mod does not need to be installed.
 - The list shows only the file name, size and date.
-  A `.prj` made by an earlier version (without the embedded source) opens only if the source `.rep` exists;
-  saving it once with F7 converts it to the new format with the source included.
+- Projects of the Vice City version cannot be opened in San Andreas (`VICE CITY PROJECT`), and the other way round.
 - A project whose start was trimmed opens at the start mark frame.
 - Keys pressed during a replay (including the editor) are not passed to the game (e.g. no crouching after you exit).
 - When opening a project, the mod briefly creates `ReplayEditor.tmp` in the user folder and deletes it right away.
@@ -241,4 +246,5 @@ when checking an edited camera.
 
 `build.py` — MSVC 14.29 (freestanding DLL without the Windows SDK); copies the output to the `CLEO` folder.
 The DLL is locked while the game runs, so close the game before building.
-`tools\emu_editor.py <file.rep>` — verifies the real DLL on fake game memory with the Unicorn emulator.
+`tools\emu_editor.py <file.rep>` — verifies the real DLL on fake game memory (gta_sa.exe 1.0 US layout) with the Unicorn emulator.
+`tools\repparse.py <file.rep>` — checks a replay file; `tools\sadis.py` — disassembly helper for gta_sa.exe (capstone).
