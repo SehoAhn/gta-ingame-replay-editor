@@ -1347,11 +1347,7 @@ static void remap_sub(int k, u8 *q)
         int off = t == 3 ? 2 : 0x1A, c = clone_id(S, *(short *)(q + off));
         if (c >= 0) *(short *)(q + off) = (short)c;
     }
-    if (is_veh(t)) {                               /* colours of its carcols.dat */
-        int j;
-        for (j = 0x2D; j < 0x2F; j++) if (q[j] < S->pal_n) q[j] = (u8)(q[j] + S->pal_base);
-        q[1] = S->vmap[q[1]];
-    }
+    if (is_veh(t)) q[1] = S->vmap[q[1]];           /* (carcols.dat colours: at render, hk_editmat) */
     else if (t == 3) q[1] = S->pmap[q[1]];
     else if (t == 4) { q[1] = S->pmap[q[1]]; if (q[3]) q[3] = (u8)(S->vmap[q[3] - 1] + 1); }
     else if (t == 13) { short i = *(short *)(q + 2); if (i >= 0 && i < 256) *(short *)(q + 2) = (short)S->vmap[i]; }
@@ -2270,59 +2266,47 @@ static void exit_editor(void)
     logs("exit");
 }
 
-/* ------------------------------------------------ SUB 1 looks (appearance)
-   Files in <game>\CLEO\ReplayEditor\Looks\SUB1\ apply to the sub replay's
-   entities, read whenever a project with a sub is edited / played:
-   - player.bmp: the player model's atomics are drawn by 0x581AE0, which sets
-     every material to Players[0].m_pSkinTexture (0x94AE94) first. Its first
-     instruction (mov eax,[0x94AE94], 5 bytes) is patched into a call that
-     returns the sub skin when the atomic belongs to a sub ped (clump = ped +0x4C).
-   - <model>.txd: loaded like CTxdStore::LoadTxd 0x580CD0 does. The render
-     callback (atomic +0x48) of every atomic of the sub's vehicles / peds is
-     wrapped: textures with the same name are swapped in for the draw and put
-     back after it (parts drawn later from the alpha list keep the originals).
-   - carcols.dat: the 'col' section goes into free entries of the 256-colour
-     palette 0x939228 after the game's own; sub vehicle colours point there. */
+/* ------------------------------------------------ SUB looks (appearance)
+   Files in <game>\CLEO\ReplayEditor\Looks\SUBn\ apply to sub n's entities,
+   read whenever a project with subs is edited / played:
+   - <model>.txd: read like CTxdStore::LoadTxd 0x731DD0 does. Every atomic is
+     finally drawn by AtomicDefaultRenderCallBack 0x7491C0 (directly, from the
+     vehicle / ped callbacks and from the alpha lists drawn later); its first
+     instruction is diverted here: for an atomic of a sub entity, textures with
+     the same name are swapped in for the draw and put back after it.
+   - carcols.dat: the 'col' section is the sub's own colour list (the game's
+     table 0xB4E480 has only 128 entries, all in use). CVehicle::SetupRender
+     0x6D6600.. sets the vehicle's colour numbers (ms_currentCol 0xB4E3F0) and
+     calls SetEditableMaterials(clump) 0x4C8430 (at 0x6D662B), which reads the
+     table: for a sub vehicle those 4 table entries hold the sub's colours
+     during that call.
+   - <model>.dff: (P5b)
+   player.bmp / particle.cfg (Vice City) do not exist in San Andreas. */
 #define LOOKS_BASE       "CLEO\\ReplayEditor\\Looks\\SUB"   /* + n + "\\" */
-#define LOOKS_DIAG       0                 /* 1: log swap counters every 3 s */
-#define A_SKIN_TEX       0x94AE94
-#define SITE_SKIN_CB     0x581AE0
-#define A_CARCOLS        0x939228
-#define A_PEDPOOL        0x97F2AC
-#define A_VEHPOOL        0xA0FDE4
-#define F_TXD_MODE       0x63EFD0
-#define F_STREAM_OPEN    0x6459C0
-#define F_STREAM_FIND    0x64FAC0
-#define F_TXD_READ       0x61E710
-#define F_STREAM_CLOSE   0x6458F0
-#define F_IMAGE_READ     0x657870
-#define F_IMAGE_RFMT     0x6602E0
-#define F_RASTER_CREATE  0x655490
-#define F_RASTER_SETIMG  0x6602B0
-#define F_TEX_CREATE     0x64DE60
-#define F_TEX_DESTROY    0x64DEC0
-#define F_IMAGE_DESTROY  0x6512B0
-#define F_CLUMP_ATOMICS  0x640D00
-#define F_GEOM_MATERIALS 0x64CC90
-#define F_ATOMIC_DEFAULT 0x6405A0
+#define A_CARCOLS        0xB4E480          /* CRGBA ms_vehicleColourTable[128] */
+#define A_CURCOL         0xB4E3F0          /* u8 ms_currentCol[4] */
+#define A_PEDPOOL        0xB74490
+#define A_VEHPOOL        0xB74494
+#define F_STREAM_OPEN    0x7ECEF0
+#define F_STREAM_FIND    0x7ED2D0
+#define F_TXD_READ       0x730FC0          /* RwTexDictionaryGtaStreamRead */
+#define F_STREAM_CLOSE   0x7ECE20
+#define F_CLUMP_ATOMICS  0x749B70
+#define F_GEOM_MATERIALS 0x74C790
+#define F_ATOMIC_DEFAULT 0x7491C0
+#define SITE_EDITMAT     0x6D662B
 typedef u8 *(__cdecl *AtomCB)(u8 *);
 typedef u8 *(__cdecl *ForAllFn)(u8 *, void *, void *);
-typedef void (__cdecl *I1cFn)(int);
 typedef u8 *(__cdecl *StreamOpenFn)(int, int, const char *);
 typedef int (__cdecl *StreamFindFn)(u8 *, int, void *, void *);
 typedef u8 *(__cdecl *RwP1Fn)(u8 *);
 typedef int (__cdecl *StreamCloseFn)(u8 *, void *);
-typedef u8 *(__cdecl *ImageReadFn)(const char *);
-typedef int (__cdecl *RFmtFn)(u8 *, int, int *, int *, int *, int *);
-typedef u8 *(__cdecl *RasterCreateFn)(int, int, int, int);
-typedef u8 *(__cdecl *SetImgFn)(u8 *, u8 *);
 
 typedef struct { char name[64]; u32 size, t0, t1; u8 *txd; } LookTxd;
 static LookTxd lk_txd[64];                 /* loaded .txd files "SUBn\file" (kept, reloaded when changed) */
 static int nlk_txd;
-static u8 pal_backup[256 * 4];
-static int pal_game = -1;                  /* colours of the game (backup taken), -1 = none */
 static int looks_any;                      /* some sub has .txd looks */
+static u8 sub_pal[MAXSUB][128 * 4];        /* each sub's carcols.dat colours */
 
 /* "CLEO\ReplayEditor\Looks\SUBn\" + file */
 static char *looks_path(char *d, int k, const char *file)   /* returns d */
@@ -2341,565 +2325,120 @@ static u8 *ent_at(u32 pool_ptr_addr, int idx, int size)
     return (u8 *)pool[0] + idx * size;
 }
 
-static u32 __cdecl pick_skin(u8 *atomic)
+/* ---- the clumps of the sub entities, collected every frame after the playback */
+static u8 *sub_clumps[256];
+static u8 sub_clump_k[256];
+static int n_sub_clumps;
+static u8 *sub_vclumps[128];               /* sub vehicles with carcols.dat colours */
+static u8 sub_vclump_k[128];
+static int n_sub_vclumps;
+static void looks_wrap(void)
 {
-    u32 main_skin = G32(A_SKIN_TEX);
     int i, k;
-    if (!g_nsub || !ed.active || !atomic) return main_skin;
+    n_sub_clumps = n_sub_vclumps = 0;
+    if (!ed.active || !g_nsub || !looks_any || G8(A_MODE) != 1) return;
     for (k = 0; k < g_nsub; k++) {
         Sub *S = &subs[k];
-        if (!S->skin_on) continue;
-        for (i = 0; i < S->npslot; i++) {
-            u8 *ped = ent_at(A_PEDPOOL, S->pslot[i], 0x6D8);
-            if (ped && *(u32 *)(ped + 0x4C) == *(u32 *)(atomic + 0x3C)) return (u32)S->skin;
+        if (!S->ntex && !S->pal_n) continue;
+        for (i = 0; i < S->nvslot + S->npslot; i++) {
+            int veh = i < S->nvslot;                              /* recorded index -> pool slot (maps) */
+            int slot = veh ? ((int *)A_VEH_MAP)[S->vslot[i]] : ((int *)A_PED_MAP)[S->pslot[i - S->nvslot]];
+            u8 *e = slot < 0 ? 0 : veh ? ent_at(A_VEHPOOL, slot, 0xA18) : ent_at(A_PEDPOOL, slot, 0x7C4);
+            u8 *clump = e ? *(u8 **)(e + 0x18) : 0;               /* CEntity::m_pRwObject */
+            if (!clump || clump[0] != 2) continue;                /* rpCLUMP */
+            if (S->ntex && n_sub_clumps < 256) { sub_clump_k[n_sub_clumps] = (u8)k; sub_clumps[n_sub_clumps++] = clump; }
+            if (veh && S->pal_n && n_sub_vclumps < 128) { sub_vclump_k[n_sub_vclumps] = (u8)k; sub_vclumps[n_sub_vclumps++] = clump; }
         }
     }
-    return main_skin;
 }
 
-/* replaces "mov eax, [A_SKIN_TEX]" at the start of the callback: [esp+8] = atomic */
-__declspec(naked) static void skin_stub(void)
-{
-    __asm {
-        push dword ptr [esp + 8]
-        call pick_skin
-        add esp, 4
-        ret
-    }
-}
-
-static void install_skin_patch(void)
-{
-    static const u8 ORIG[5] = { 0xA1, 0x94, 0xAE, 0x94, 0x00 };
-    u8 *p = (u8 *)SITE_SKIN_CB;
-    u32 old;
-    int i;
-    for (i = 0; i < 5; i++) if (p[i] != ORIG[i]) { logs("skin patch: unexpected bytes, skipped"); return; }
-    if (!pVirtualProtect(p, 5, 0x40, &old)) return;
-    p[0] = 0xE8;
-    *(int *)(p + 1) = (int)((u32)skin_stub - (SITE_SKIN_CB + 5));
-    pVirtualProtect(p, 5, old, &old);
-    logs("skin patch installed");
-}
-
-/* ---- atomic render callback wrapper (sub entities with .txd looks) */
-#define WRAPN 2048
-static u32 wr_atom[WRAPN], wr_cb[WRAPN];
-static u8 wr_sub[WRAPN];
-static int wr_count;
-static u32 *wr_slot(u32 a)
-{
-    u32 h = (a >> 4) & (WRAPN - 1);
-    int n;
-    for (n = 0; n < WRAPN; n++, h = (h + 1) & (WRAPN - 1))
-        if (wr_atom[h] == a || wr_atom[h] == 0) return &wr_atom[h];
-    return 0;
-}
-
+/* ---- .txd: texture swap around the default atomic render */
 static u8 *sw_mat[96], *sw_tex[96];
 static int sw_n;
-static u32 dg_ent, dg_clump, dg_wrapped, dg_render, dg_mats, dg_swaps, dg_last, dg_defer;   /* diagnostics (log) */
-static u8 *sub_clumps[256];                /* clumps of the sub entities this frame */
-static u8 sub_clump_k[256];                /* ... and their sub */
-static int n_sub_clumps;
-static char dg_names[200];
 static u8 *__cdecl swap_cb(u8 *mat, void *data)
 {
     u8 *tex = *(u8 **)mat;
     Sub *S = &subs[(int)data];
     int i;
     if (!tex || sw_n >= 96) return mat;
-    dg_mats++;
-    if (slen(dg_names) < 150) { char *e = dg_names + slen(dg_names); e = dput(e, (const char *)tex + 0x10, 24); sput(e, " "); }   /* <= 178 of 200 */
     for (i = 0; i < S->ntex; i++) {
         const char *a = (const char *)tex + 0x10, *b = (const char *)S->tex[i] + 0x10;
         int k = 0;
         while (k < 32 && a[k] && (a[k] | 0x20) == (b[k] | 0x20)) k++;
         if (k == 32 || (a[k] == 0 && b[k] == 0)) {
-            if (S->tex[i] != tex) { sw_mat[sw_n] = mat; sw_tex[sw_n++] = tex; *(u8 **)mat = S->tex[i]; dg_swaps++; }
+            if (S->tex[i] != tex) { sw_mat[sw_n] = mat; sw_tex[sw_n++] = tex; *(u8 **)mat = S->tex[i]; }
             break;
         }
     }
     return mat;
 }
 
+/* AtomicDefaultRenderCallBack: "push esi; mov esi, [esp+8]" (5 bytes) are
+   replaced by a jmp here; the trampoline runs them and goes on at +5 */
+static u8 atom_tramp[16];
+static int atom_hooked;
 static u8 *__cdecl looks_render(u8 *atomic)
 {
-    u32 *s = wr_slot((u32)atomic), cb = F_ATOMIC_DEFAULT;
-    u8 *geo = *(u8 **)(atomic + 0x18), *r;
+    u8 *cl, *geo, *r;
     int i, n0 = sw_n, k = -1;
-    if (s && *s == (u32)atomic && wr_cb[s - wr_atom]) { cb = wr_cb[s - wr_atom]; k = wr_sub[s - wr_atom]; }
-    dg_render++;
-    if (geo && k >= 0 && k < g_nsub && subs[k].ntex) ((ForAllFn)F_GEOM_MATERIALS)(geo, (void *)swap_cb, (void *)k);
-    r = ((AtomCB)cb)(atomic);
+    if (n_sub_clumps && atomic && (cl = *(u8 **)(atomic + 0x3C)) != 0)
+        for (i = 0; i < n_sub_clumps; i++) if (sub_clumps[i] == cl) { k = sub_clump_k[i]; break; }
+    if (k >= 0 && k < g_nsub && (geo = *(u8 **)(atomic + 0x18)) != 0) ((ForAllFn)F_GEOM_MATERIALS)(geo, (void *)swap_cb, (void *)k);
+    r = ((AtomCB)(void *)atom_tramp)(atomic);
     for (i = sw_n - 1; i >= n0; i--) *(u8 **)sw_mat[i] = sw_tex[i];
     sw_n = n0;
     return r;
 }
-
-static u8 *__cdecl wrap_cb(u8 *atomic, void *data)
+static void install_atom_hook(void)
 {
-    u32 cb = *(u32 *)(atomic + 0x48), *s;
-    if (cb == (u32)looks_render || cb == SITE_SKIN_CB) return atomic;   /* the player skin has its own way */
-    s = wr_slot((u32)atomic);
-    if (!s) return atomic;
-    dg_wrapped++;
-    if (*s == 0) wr_count++;
-    *s = (u32)atomic;
-    wr_cb[s - wr_atom] = cb;
-    wr_sub[s - wr_atom] = (u8)(int)data;
-    *(u32 *)(atomic + 0x48) = (u32)looks_render;
-    return atomic;
-}
-static u8 *__cdecl unwrap_cb(u8 *atomic, void *data)
-{
-    u32 *s;
-    (void)data;
-    if (*(u32 *)(atomic + 0x48) != (u32)looks_render) return atomic;
-    s = wr_slot((u32)atomic);
-    *(u32 *)(atomic + 0x48) = s && *s == (u32)atomic && wr_cb[s - wr_atom] ? wr_cb[s - wr_atom] : F_ATOMIC_DEFAULT;
-    return atomic;
+    static const u8 ORIG[5] = { 0x56, 0x8B, 0x74, 0x24, 0x08 };
+    u8 *p = (u8 *)F_ATOMIC_DEFAULT;
+    u32 old;
+    int i;
+    for (i = 0; i < 5; i++) if (p[i] != ORIG[i]) { logs("txd looks: AtomicDefaultRenderCallBack has unexpected bytes, not hooked"); return; }
+    if (!pVirtualProtect(atom_tramp, sizeof(atom_tramp), 0x40, &old)) return;
+    memcpy(atom_tramp, ORIG, 5);
+    atom_tramp[5] = 0xE9; *(int *)(atom_tramp + 6) = (int)((F_ATOMIC_DEFAULT + 5) - ((u32)atom_tramp + 10));
+    if (!pVirtualProtect(p, 5, 0x40, &old)) return;
+    p[0] = 0xE9; *(int *)(p + 1) = (int)((u32)looks_render - (F_ATOMIC_DEFAULT + 5));
+    pVirtualProtect(p, 5, old, &old);
+    atom_hooked = 1;
+    logs("txd looks: AtomicDefaultRenderCallBack hooked");
 }
 
-static void for_sub_clumps(void *cb)
+/* ---- carcols.dat: the sub's colours in the 4 table entries its vehicle uses */
+static u32 orig_editmat;
+static void __cdecl hk_editmat(u8 *clump)
 {
-    int i, k;
-    for (k = 0; k < g_nsub; k++) {
-        Sub *S = &subs[k];
-        if (!S->ntex) continue;
-        for (i = 0; i < S->nvslot + S->npslot; i++) {
-            u8 *e = i < S->nvslot ? ent_at(A_VEHPOOL, S->vslot[i], 0x5DC) : ent_at(A_PEDPOOL, S->pslot[i - S->nvslot], 0x6D8);
-            u8 *clump = e ? *(u8 **)(e + 0x4C) : 0;
-            if (e) dg_ent++;
-            if (clump && clump[0] == 2) {                   /* rpCLUMP */
-                dg_clump++;
-                if (cb == (void *)wrap_cb && n_sub_clumps < 256) { sub_clump_k[n_sub_clumps] = (u8)k; sub_clumps[n_sub_clumps++] = clump; }
-                ((ForAllFn)F_CLUMP_ATOMICS)(clump, cb, (void *)k);
-            }
+    u8 save[4][4], *tab = (u8 *)A_CARCOLS;
+    int i, k = -1, c;
+    for (i = 0; i < n_sub_vclumps; i++) if (sub_vclumps[i] == clump) { k = sub_vclump_k[i]; break; }
+    if (k >= 0 && k < g_nsub)
+        for (i = 0; i < 4; i++) {
+            c = G8(A_CURCOL + i);
+            memcpy(save[i], tab + (c & 127) * 4, 4);
+            if (c < subs[k].pal_n) memcpy(tab + c * 4, sub_pal[k] + c * 4, 4);
         }
-    }
+    ((void (__cdecl *)(u8 *))orig_editmat)(clump);
+    if (k >= 0 && k < g_nsub)
+        for (i = 3; i >= 0; i--) memcpy(tab + (G8(A_CURCOL + i) & 127) * 4, save[i], 4);
 }
 
-/* every frame after the playback: wrap atomics of sub entities (re)created by it */
-static void looks_wrap(void)
-{
-    if (!ed.active || !g_nsub || !looks_any || G8(A_MODE) != 1) return;
-    if (wr_count > WRAPN * 3 / 4) {                /* stale entries of deleted entities: start over */
-        for_sub_clumps((void *)unwrap_cb);
-        memset(wr_atom, 0, sizeof(wr_atom)); wr_count = 0;
-    }
-    n_sub_clumps = 0;
-    for_sub_clumps((void *)wrap_cb);
-    if (LOOKS_DIAG && (int)(now_ms() - dg_last) > 3000) {   /* diagnostics every 3 s (debug) */
-        static char line[1200];                              /* static: never on the stack (was overflowing) */
-        char *e = sput(line, "looks diag: sub slots v");
-        int i;
-        e = iput(e, subs[0].nvslot, 0); e = sput(e, " p"); e = iput(e, subs[0].npslot, 0);
-        e = sput(e, " entities "); e = iput(e, (int)dg_ent, 0); e = sput(e, " clumps "); e = iput(e, (int)dg_clump, 0);
-        e = sput(e, " wrapped "); e = iput(e, (int)dg_wrapped, 0); e = sput(e, " renders "); e = iput(e, (int)dg_render, 0);
-        e = sput(e, " materials "); e = iput(e, (int)dg_mats, 0); e = sput(e, " swaps "); e = iput(e, (int)dg_swaps, 0);
-        e = sput(e, " deferred "); e = iput(e, (int)dg_defer, 0);
-        e = sput(e, " | drawn: "); e = sput(e, dg_names); e = sput(e, "| txd: ");
-        for (i = 0; i < subs[0].ntex && i < 8; i++) { e = dput(e, (const char *)subs[0].tex[i] + 0x10, 24); e = sput(e, " "); }
-        if (subs[0].nvslot) {
-            u8 *v = ent_at(A_VEHPOOL, subs[0].vslot[0], 0x5DC);
-            e = sput(e, "| veh0 "); e = hput(e, (u32)v);
-            if (v) { u8 *c = *(u8 **)(v + 0x4C); e = sput(e, " obj "); e = hput(e, (u32)c); if (c) { e = sput(e, " type "); e = iput(e, c[0], 0); } }
-        }
-        logs(line);
-        dg_last = now_ms(); dg_ent = dg_clump = dg_wrapped = dg_render = dg_mats = dg_swaps = dg_defer = 0; dg_names[0] = 0;
-    }
-}
-
-/* atomics queued by the render callbacks (e.g. alpha parts of vehicles) are drawn
-   later by CVisibilityPlugins loops 0x581310 (list 0x97F2F8) and 0x581410 (list
-   0x983B3C) with AtomicDefaultRenderCallBack: those two calls come here */
-#define SITE_DEFER1 0x581338
-#define SITE_DEFER2 0x581423
-static u8 *__cdecl deferred_render(u8 *atomic)
-{
-    u8 *cl = atomic ? *(u8 **)(atomic + 0x3C) : 0, *geo, *r;
-    int i, n0;
-    if (cl && looks_any && g_nsub && ed.active)
-        for (i = 0; i < n_sub_clumps; i++)
-            if (sub_clumps[i] == cl && sub_clump_k[i] < g_nsub) {
-                geo = *(u8 **)(atomic + 0x18);
-                n0 = sw_n;
-                dg_defer++;
-                if (geo) ((ForAllFn)F_GEOM_MATERIALS)(geo, (void *)swap_cb, (void *)(int)sub_clump_k[i]);
-                r = ((AtomCB)F_ATOMIC_DEFAULT)(atomic);
-                for (i = sw_n - 1; i >= n0; i--) *(u8 **)sw_mat[i] = sw_tex[i];
-                sw_n = n0;
-                return r;
-            }
-    return ((AtomCB)F_ATOMIC_DEFAULT)(atomic);
-}
-
-/* ---- <model>.dff: a copy of the model info in a free model number, its clump
-   read from Looks\SUB1 (textures from the model's own txd) and set up by the
-   game's SetClump (vtable +0x24), as CStreaming::ConvertBufferToObject 0x40C1E0
-   / CFileLoader::LoadClumpFile 0x48D5E0 do. Model info: name +4, type +0x19,
-   refs +0x24, txd slot +0x26, clump +0x28; pointers 0x92D4C8[6500];
-   streaming state 0x94DDD8 + id * 0x14 (1 = loaded). */
-#define A_MODELINFO      0x92D4C8
-#define A_STREAMINFO     0x94DDD8
-#define NUM_MODELS       6500
-#define F_REQUEST_MODEL  0x40E310
-#define F_LOAD_REQUESTED 0x40B5F0
-#define F_TXD_PUSH       0x580AC0
-#define F_TXD_POP        0x580AA0
-#define F_TXD_SETCUR     0x580AD0
-#define F_TXD_ADDREF     0x580A60
-#define F_CLUMP_READ     0x641A10
-#define F_SETATOMCB_CB   0x5412A0      /* RpClumpForAllAtomics callback: set render callback */
-typedef void (__cdecl *VFnc)(void);
-typedef void (__cdecl *I2cFn)(int, int);
+/* ---- <model>.dff copies: P5b (none yet; the remap / clean-up hooks keep working) */
 typedef struct { char name[64]; u32 size, t0, t1; int orig, clone, ready, sub; } LookDff;
 #define MAXDFF 32
 static LookDff lk_dff[MAXDFF];
 static int nlk_dff;
-static u8 clone_mem[MAXDFF][0x400];
-
-static int name_eq(const char *a, const char *b, int n)     /* case-insensitive, b may end with '.' */
-{
-    int k;
-    for (k = 0; k < n; k++) {
-        char x = a[k], y = b[k];
-        if (y == '.') y = 0;
-        if ((x | 0x20) != (y | 0x20) && !(x == 0 && y == 0)) return 0;
-        if (!x) return 1;
-    }
-    return 1;
-}
-
-static int find_model(const char *stem)
-{
-    u8 **mi = (u8 **)A_MODELINFO;
-    int id;
-    for (id = 0; id < NUM_MODELS; id++) if (mi[id] && name_eq((const char *)mi[id] + 4, stem, 24)) return id;
-    return -1;
-}
-
-static int free_model_id(void)
-{
-    u8 **mi = (u8 **)A_MODELINFO;
-    int id;
-    int i;
-    for (id = NUM_MODELS - 1; id > 0x200; id--) {
-        if (mi[id] || G8(A_STREAMINFO + id * 0x14) || G32(A_STREAMINFO + 8 + id * 0x14)) continue;
-        for (i = 0; i < nlk_dff && lk_dff[i].clone != id; i++) {}
-        if (i == nlk_dff) return id;
-    }
-    return -1;
-}
-
-static void mi_setclump(u8 *info, u8 *clump)
-{
-    u32 fn = (*(u32 **)info)[9];
-    __asm {
-        mov ecx, info
-        push clump
-        call fn
-    }
-}
-
-/* the copies leave the model list once no entity can use them (playback over):
-   the game's own clean-up (e.g. when it quits) must never delete them, they
-   share data with the original model info */
-#define F_CLUMP_DESTROY 0x640900
-/* RenderWare destroys every clump and atomic still allocated when its clump
-   module closes at game exit (0x640860: FreeListForAllUsed with RpClumpDestroy /
-   RpAtomicDestroy), after MatFX etc. are gone -> the copies' RW objects must be
-   destroyed here. Vehicles: the model's own DeleteRwObject (vtable +8; parts +
-   clump). Peds: only the clump (CPedModelInfo::DeleteRwObject would also free the
-   hit col model the copy shares with the original). */
-static void dff_unregister(void)
-{
-    u8 **mi = (u8 **)A_MODELINFO;
-    int i;
-    for (i = 0; i < nlk_dff; i++) {
-        u8 *info = clone_mem[i];
-        if (lk_dff[i].clone <= 0) continue;
-        if (lk_dff[i].ready && *(u8 **)(info + 0x28)) {
-            if (info[0x19] == 6) {
-                u32 fn = (*(u32 **)info)[2];
-                __asm {
-                    mov ecx, info
-                    call fn
-                }
-            } else {
-                ((RwP1Fn)F_CLUMP_DESTROY)(*(u8 **)(info + 0x28));
-            }
-            *(u8 **)(info + 0x28) = 0;
-        }
-        lk_dff[i].ready = 0;
-        if (mi[lk_dff[i].clone] == info) mi[lk_dff[i].clone] = 0;
-        G8(A_STREAMINFO + lk_dff[i].clone * 0x14) = 0;
-    }
-}
-
-static u8 *read_clump(const char *path, int txdslot)
-{
-    u8 *st, *clump = 0;
-    ((VFnc)F_TXD_PUSH)();
-    ((I1cFn)F_TXD_SETCUR)(txdslot);
-    st = ((StreamOpenFn)F_STREAM_OPEN)(2, 1, path);
-    if (st) {
-        if (((StreamFindFn)F_STREAM_FIND)(st, 0x10, 0, 0)) clump = ((RwP1Fn)F_CLUMP_READ)(st);   /* rwID_CLUMP */
-        ((StreamCloseFn)F_STREAM_CLOSE)(st, 0);
-    }
-    ((VFnc)F_TXD_POP)();
-    return clump;
-}
-
-/* one Looks\SUBn\<model>.dff (sub k); returns the copy's index in lk_dff, -1 = none */
-static int load_dff(int k, const char *fname, u32 sz, u32 t0, u32 t1)
-{
-    static char path[300];
-    char line[160];
-    LookDff *L = 0;
-    u8 **mi = (u8 **)A_MODELINFO, *clump;
-    int i, orig, type;
-    for (i = 0; i < nlk_dff; i++) if (lk_dff[i].sub == k && name_eq(lk_dff[i].name, fname, 64)) { L = &lk_dff[i]; break; }
-    if (L && L->clone > 0 && L->ready && G8(A_STREAMINFO + L->clone * 0x14) == 1) return (int)(L - lk_dff);   /* already set up */
-    orig = find_model(fname);
-    if (orig < 0) { sput(sput(line, "looks: no model named like "), fname); logs(line); return -1; }
-    type = mi[orig][0x19];
-    if (type != 6 && type != 7) { sput(sput(line, "looks: not a vehicle / ped model: "), fname); logs(line); return -1; }
-    if (!L) {
-        if (nlk_dff >= MAXDFF) return -1;
-        L = &lk_dff[nlk_dff++];
-        scopy(L->name, fname, sizeof(L->name));
-        L->sub = k;
-        L->clone = free_model_id();
-        if (L->clone < 0) { logs("looks: no free model number"); nlk_dff--; return -1; }
-        L->ready = 0;
-    }
-    L->orig = orig; L->size = sz; L->t0 = t0; L->t1 = t1;
-    if (G8(A_STREAMINFO + orig * 0x14) != 1) {                       /* model + txd needed for the textures */
-        ((I2cFn)F_REQUEST_MODEL)(orig, 0);
-        ((I1cFn)F_LOAD_REQUESTED)(0);
-    }
-    if (G8(A_STREAMINFO + orig * 0x14) != 1) { sput(sput(line, "looks: model not loaded: "), fname); logs(line); return -1; }
-    L->ready = 0;
-    looks_path(path, k, fname);
-    clump = read_clump(path, *(short *)(mi[orig] + 0x26));
-    if (!clump) { sput(sput(line, "looks: could not read "), fname); logs(line); return -1; }
-    {
-        u8 *info = clone_mem[L - lk_dff];
-        memcpy(info, mi[orig], sizeof(clone_mem[0]));
-        *(u32 *)(info + 0x28) = 0;                                   /* no clump yet */
-        *(short *)(info + 0x24) = 1000;                              /* never "unused" */
-        mi[L->clone] = info;
-        mi_setclump(info, clump);
-        if (orig == 0)                                               /* player: the skin callback (sub skin) */
-            ((ForAllFn)F_CLUMP_ATOMICS)(clump, (void *)F_SETATOMCB_CB, (void *)SITE_SKIN_CB);
-        G8(A_STREAMINFO + L->clone * 0x14) = 1;
-        L->ready = 1;
-    }
-    {
-        char *e = sput(line, "looks SUB"); *e++ = (char)('1' + k); e = sput(e, ": "); e = sput(e, fname);
-        e = sput(e, " -> model "); e = iput(e, L->clone, 0); e = sput(e, " (copy of "); e = iput(e, orig, 0); sput(e, ")");
-        logs(line);
-    }
-    return (int)(L - lk_dff);
-}
-
-/* ---- particle.cfg: read by the game's loader 0x565B00 (thiscall, table) into a
-   copy of the 83-entry table 0x975428 (0x94 each); the file name pointer 0x698780
-   is pointed at Looks\SUB1 for the call (relative to DATA). Sub particle packets
-   carry type | 0x80; their creation (0x563CC0, called at 0x621CD0) uses the sub
-   values of the fields particle.cfg sets. Particles already alive are drawn with
-   the game's table, so only what is decided at creation can differ. */
-#define A_PARTSYS       0x975428
-#define N_PARTSYS       83
-#define PS_SIZE         0x94
-#define F_PART_LOAD     0x565B00
-#define A_PART_CFGNAME  0x698780
-#define SITE_ADDPART    0x621CD0
-static u8 part_tab[MAXSUB][256 * PS_SIZE];  /* each sub's particle table (game table + its particle.cfg) */
-static const u8 PS_FIELDS[][2] = {           /* offset, size of every value particle.cfg sets */
-    { 0x18, 4 }, { 0x1C, 4 }, { 0x20, 4 }, { 0x24, 2 }, { 0x26, 2 }, { 0x28, 2 }, { 0x2A, 2 }, { 0x2C, 4 },
-    { 0x30, 4 }, { 0x34, 2 }, { 0x36, 1 }, { 0x38, 2 }, { 0x3A, 1 }, { 0x3C, 2 }, { 0x3E, 2 }, { 0x40, 1 },
-    { 0x41, 1 }, { 0x42, 2 }, { 0x44, 2 }, { 0x48, 4 }, { 0x4C, 4 }, { 0x50, 4 }, { 0x54, 4 }, { 0x58, 4 },
-    { 0x5C, 4 }, { 0x60, 4 }, { 0x64, 4 }, { 0x68, 4 }, { 0x6C, 4 }, { 0x70, 1 }, { 0x71, 1 }, { 0x72, 1 },
-    { 0x74, 1 }, { 0x75, 1 }, { 0x76, 1 }, { 0x77, 1 }, { 0x7C, 4 }, { 0x80, 4 }, { 0x84, 4 }, { 0x88, 4 } };
-
-static void part_swap(int k, int type)
-{
-    u8 *a = (u8 *)A_PARTSYS + type * PS_SIZE, *b = part_tab[k] + type * PS_SIZE, t;
-    int i, q;
-    for (i = 0; i < (int)(sizeof(PS_FIELDS) / 2); i++)
-        for (q = 0; q < PS_FIELDS[i][1]; q++) { t = a[PS_FIELDS[i][0] + q]; a[PS_FIELDS[i][0] + q] = b[PS_FIELDS[i][0] + q]; b[PS_FIELDS[i][0] + q] = t; }
-}
-
-typedef u32 (__cdecl *AddPartFn)(int, void *, void *, void *, u32, void *, int, int, int, int);
-#define PART_SUBMARK 0xA1                 /* CParticle +0x53 = 0xA1 + sub (0xA1 .. 0xA9) */
-
-/* CParticle::Update 0x561E10 recolours every particle each frame from the table
-   (ebp = its system entry, ebx = the particle): fade end time p+0x1C; while it
-   runs colour = initial (+0x70) + (fade colour (+0x75) - initial) * (1 - left /
-   fade time (+0x7C)), afterwards the fade colour. That block (0x562BF1 ..
-   0x562D88) is entered through part_fade_stub: SUB 1 particles get the same
-   formula with the sub particle.cfg values. */
-#define SITE_PARTFADE    0x562BF1
-#define PARTFADE_RESUME  0x562BF6
-#define PARTFADE_END     0x562D88
-static void __cdecl sub_fade(u8 *pt, u8 *sys)
-{
-    u32 endt = *(u32 *)(pt + 0x1C), now = G32(0x974B2C), ft;
-    int n = pt[0x53] - PART_SUBMARK, k, v;
-    u8 *tab = n >= 0 && n < g_nsub && subs[n].part_on ? part_tab[n] + (sys - (u8 *)A_PARTSYS) : sys;
-    if (!endt) return;
-    ft = *(u32 *)(tab + 0x7C);
-    if (endt <= now || !ft) { for (k = 0; k < 3; k++) pt[0x4F + k] = tab[0x75 + k]; return; }
-    {   /* integers only: the FPU stack is in use here (5 values); the game truncates too */
-        int done = (int)ft - (int)(endt - now);
-        for (k = 0; k < 3; k++) {
-            v = tab[0x70 + k] + (tab[0x75 + k] - tab[0x70 + k]) * done / (int)ft;
-            pt[0x4F + k] = (u8)(v < 0 ? 0 : v > 255 ? 255 : v);
-        }
-    }
-}
-__declspec(naked) static void part_fade_stub(void)
-{
-    __asm {
-        cmp byte ptr [ebx + 0x53], PART_SUBMARK
-        jb main_particle
-        cmp byte ptr [ebx + 0x53], PART_SUBMARK + MAXSUB - 1
-        jbe sub_particle
-    main_particle:
-        mov edi, [ebx + 0x1C]                   ; the replaced instructions
-        test edi, edi
-        push PARTFADE_RESUME                    ; back to the original jz
-        ret
-    sub_particle:
-        pushad
-        push ebp
-        push ebx
-        call sub_fade
-        add esp, 8
-        popad
-        push PARTFADE_END
-        ret
-    }
-}
-
-static void install_partfade(void)
-{
-    static const u8 ORIG[5] = { 0x8B, 0x7B, 0x1C, 0x85, 0xFF };
-    u8 *p = (u8 *)SITE_PARTFADE;
-    u32 old;
-    int i;
-    for (i = 0; i < 5; i++) if (p[i] != ORIG[i]) { logs("particle fade patch: unexpected bytes, skipped"); return; }
-    if (!pVirtualProtect(p, 5, 0x40, &old)) return;
-    p[0] = 0xE9;
-    *(int *)(p + 1) = (int)((u32)part_fade_stub - (SITE_PARTFADE + 5));
-    pVirtualProtect(p, 5, old, &old);
-    logs("particle fade patch installed");
-}
-static u32 __cdecl hk_addpart(int type, void *pos, void *vel, void *ent, u32 size, void *col, int a6, int a7, int a8, int a9)
-{
-    u32 r;
-    if (!(type & 0x80)) {
-        r = ((AddPartFn)orig_addpart)(type, pos, vel, ent, size, col, a6, a7, a8, a9);
-        if (r) ((u8 *)r)[0x53] = 0;
-        return r;
-    }
-    {
-        int k = (int)(size & 0xF) - 1;                  /* sub number from the size's low bits */
-        type &= 0x7F;
-        size &= ~0xFu;
-        if (k < 0 || k >= g_nsub || !subs[k].part_on || type >= N_PARTSYS)
-            return ((AddPartFn)orig_addpart)(type, pos, vel, ent, size, col, a6, a7, a8, a9);
-        part_swap(k, type);
-        r = ((AddPartFn)orig_addpart)(type, pos, vel, ent, size, col, a6, a7, a8, a9);
-        part_swap(k, type);
-        if (r) ((u8 *)r)[0x53] = (u8)(PART_SUBMARK + k);   /* CParticle padding byte: a SUB n particle */
-        return r;
-    }
-}
-
-static void load_particles(int k, u32 sz, u32 t0, u32 t1)
-{
-    static char rel[80], path[120];
-    static char buf[60000];
-    Sub *S = &subs[k];
-    u32 r = 0, old, oldp;
-    void *h;
-    u8 *tab = part_tab[k];
-    int ok = 0, i;
-    if (!orig_addpart) return;
-    if (S->part_size == sz && S->part_t0 == t0 && S->part_t1 == t1 && S->part_size) { S->part_on = 1; return; }
-    if (sz == 0 || sz >= 55000) { logs("looks: particle.cfg too big"); return; }
-    looks_path(sput(rel, "..\\"), k, "particle.cfg");
-    looks_path(path, k, "particle.cfg");
-    h = pCreateFileA(path, 0x80000000, 1, 0, 3, 0x80, 0);
-    if (h == (void *)-1) return;
-    pReadFile(h, buf, sizeof(buf) - 1, &r, 0);
-    pCloseHandle(h);
-    buf[r] = 0;
-    for (i = 0; buf[i]; i++)                               /* the loader stops at ";the end" */
-        if (buf[i] == ';' && buf[i + 1] == 't' && buf[i + 2] == 'h' && buf[i + 3] == 'e' && buf[i + 4] == ' '
-            && buf[i + 5] == 'e' && buf[i + 6] == 'n' && buf[i + 7] == 'd') { ok = 1; break; }
-    if (!ok) { logs("looks: particle.cfg has no ';the end' line - not used"); return; }
-    memcpy(part_tab[k], (void *)A_PARTSYS, N_PARTSYS * PS_SIZE);
-    if (!pVirtualProtect((void *)A_PART_CFGNAME, 4, 0x40, &old)) return;
-    oldp = G32(A_PART_CFGNAME);
-    G32(A_PART_CFGNAME) = (u32)rel;
-    __asm {
-        mov ecx, tab
-        mov eax, F_PART_LOAD
-        call eax
-    }
-    G32(A_PART_CFGNAME) = oldp;
-    pVirtualProtect((void *)A_PART_CFGNAME, 4, old, &old);
-    cwd_game();
-    S->part_size = sz; S->part_t0 = t0; S->part_t1 = t1;
-    S->part_on = 1;
-    logs("looks: particle.cfg read");
-}
-
-static int find_file(const char *path, u32 *size, u32 *t0, u32 *t1)
-{
-    static u8 fd[320];
-    void *fh;
-    if (!pFindFirstFileA) return 0;
-    fh = pFindFirstFileA(path, fd);
-    if (fh == (void *)-1 || !fh) return 0;
-    pFindClose(fh);
-    if (*(u32 *)fd & 0x10) return 0;
-    *t0 = *(u32 *)(fd + 20); *t1 = *(u32 *)(fd + 24); *size = *(u32 *)(fd + 32);
-    return 1;
-}
+static void dff_unregister(void) {}
 
 static u8 *load_txd(const char *path)
 {
     u8 *st, *txd = 0;
-    ((I1cFn)F_TXD_MODE)(1);
     st = ((StreamOpenFn)F_STREAM_OPEN)(2, 1, path);    /* rwSTREAMFILENAME, rwSTREAMREAD */
     if (!st) return 0;
-    if (((StreamFindFn)F_STREAM_FIND)(st, 0x16, 0, 0)) txd = ((RwP1Fn)F_TXD_READ)(st);
+    if (((StreamFindFn)F_STREAM_FIND)(st, 0x16, 0, 0)) txd = ((RwP1Fn)F_TXD_READ)(st);   /* rwID_TEXDICTIONARY */
     ((StreamCloseFn)F_STREAM_CLOSE)(st, 0);
     return txd;
-}
-
-static u8 *load_bmp(const char *path)
-{
-    u8 *img, *ras, *tex;
-    int w, h, d, f;
-    img = ((ImageReadFn)F_IMAGE_READ)(path);
-    if (!img) return 0;
-    ((RFmtFn)F_IMAGE_RFMT)(img, 4, &w, &h, &d, &f);
-    ras = ((RasterCreateFn)F_RASTER_CREATE)(w, h, d, f);
-    tex = 0;
-    if (ras) {
-        ((SetImgFn)F_RASTER_SETIMG)(ras, img);
-        tex = ((RwP1Fn)F_TEX_CREATE)(ras);
-        if (tex) { *(u32 *)(tex + 0x50) = (*(u32 *)(tex + 0x50) & 0xFFFFFF00u) | 2; scopy((char *)tex + 0x10, "subskin", 32); }
-    }
-    ((RwP1Fn)F_IMAGE_DESTROY)(img);
-    return tex;
 }
 
 static void looks_add_desc(Sub *S, const char *n)
@@ -2913,18 +2452,16 @@ static void looks_add_desc(Sub *S, const char *n)
 static void looks_unload(void)
 {
     int k;
-    if (pal_game >= 0) memcpy((u8 *)A_CARCOLS + pal_game * 4, pal_backup, (256 - pal_game) * 4);
-    pal_game = -1;
     for (k = 0; k < MAXSUB; k++) {
         Sub *S = &subs[k];
         S->pal_n = 0; S->ntex = 0; S->skin_on = 0; S->ndff = 0; S->part_on = 0; S->looks[0] = 0;
     }
     looks_any = 0;
-    memset(wr_atom, 0, sizeof(wr_atom)); wr_count = 0;
+    n_sub_clumps = n_sub_vclumps = 0;
 }
 
-/* Looks\SUBn of sub k; *pal = next free palette entry; cwd = game folder */
-static void looks_load_one(int k, int *pal_next)
+/* Looks\SUBn of sub k; cwd = game folder */
+static void looks_load_one(int k)
 {
     static u8 fd[320];
     static char path[300], key[64];
@@ -2965,49 +2502,21 @@ static void looks_load_one(int k, int *pal_next)
         } while (pFindNextFileA(fh, fd));
         pFindClose(fh);
     }
-    /* .dff files: model copies */
-    fh = pFindFirstFileA(looks_path(path, k, "*.dff"), fd);
-    if (fh != (void *)-1 && fh) {
-        do {
-            const char *nm = (const char *)(fd + 44);
-            int d;
-            if (*(u32 *)fd & 0x10 || slen(nm) >= 60 || S->ndff >= 16) continue;
-            d = load_dff(k, nm, *(u32 *)(fd + 32), *(u32 *)(fd + 20), *(u32 *)(fd + 24));
-            if (d >= 0) {
-                S->dff_orig[S->ndff] = lk_dff[d].orig; S->dff_clone[S->ndff++] = lk_dff[d].clone;
-                looks_add_desc(S, nm);
-            }
-        } while (pFindNextFileA(fh, fd));
-        pFindClose(fh);
-    }
+    (void)sz; (void)t0; (void)t1;
     cwd_game();
-    /* particle.cfg */
-    if (find_file(looks_path(path, k, "particle.cfg"), &sz, &t0, &t1)) {
-        load_particles(k, sz, t0, t1);
-        if (S->part_on) looks_add_desc(S, "particle.cfg");
-    }
-    /* player.bmp */
-    if (find_file(looks_path(path, k, "player.bmp"), &sz, &t0, &t1)) {
-        if (!S->skin || S->skin_size != sz || S->skin_t0 != t0 || S->skin_t1 != t1) {
-            if (S->skin) ((RwP1Fn)F_TEX_DESTROY)(S->skin);
-            S->skin = load_bmp(path);
-            S->skin_size = sz; S->skin_t0 = t0; S->skin_t1 = t1;
-        }
-        if (S->skin) { S->skin_on = 1; looks_add_desc(S, "player.bmp"); }
-    }
-    /* carcols.dat: 'col' section -> the next free palette entries */
+    /* carcols.dat: 'col' section -> the sub's colour list */
     if (pCreateFileA && pReadFile) {
         static char buf[16384];
         u32 r = 0;
         void *h = pCreateFileA(looks_path(path, k, "carcols.dat"), 0x80000000, 1, 0, 3, 0x80, 0);
         if (h != (void *)-1) {
-            u8 *pal = (u8 *)A_CARCOLS;
-            int base = *pal_next, n = 0, sect = 0;
+            u8 *pal = sub_pal[k];
+            int n = 0, sect = 0;
             char *q, *eol;
             pReadFile(h, buf, sizeof(buf) - 1, &r, 0);
             pCloseHandle(h);
             buf[r] = 0;
-            for (q = buf; *q && base > 0; q = eol) {
+            for (q = buf; *q; q = eol) {
                 int v[3], c;
                 for (eol = q; *eol && *eol != '\n'; eol++) {}
                 if (*eol) *eol++ = 0;
@@ -3022,20 +2531,19 @@ static void looks_load_one(int k, int *pal_next)
                     while (*q && (*q < '0' || *q > '9')) q++;
                     while (*q >= '0' && *q <= '9') v[c] = v[c] * 10 + (*q++ - '0');
                 }
-                if (base + n >= 256) break;
-                pal[(base + n) * 4] = (u8)v[0]; pal[(base + n) * 4 + 1] = (u8)v[1];
-                pal[(base + n) * 4 + 2] = (u8)v[2]; pal[(base + n) * 4 + 3] = 0xFF;
+                if (n >= 128) break;
+                pal[n * 4] = (u8)v[0]; pal[n * 4 + 1] = (u8)v[1]; pal[n * 4 + 2] = (u8)v[2]; pal[n * 4 + 3] = 0xFF;
                 n++;
             }
-            S->pal_base = base; S->pal_n = n;
-            *pal_next = base + n;
-            if (n) looks_add_desc(S, "carcols.dat");
+            S->pal_n = n;
+            if (n) { looks_add_desc(S, "carcols.dat"); looks_any = 1; }
         }
     }
     {
         char line[300], *e = sput(line, "looks SUB");
         *e++ = (char)('1' + k); e = sput(e, ": ");
-        e = sput(e, S->looks[0] ? S->looks : "none"); e = sput(e, "  textures "); iput(e, S->ntex, 0);
+        e = sput(e, S->looks[0] ? S->looks : "none"); e = sput(e, "  textures "); e = iput(e, S->ntex, 0);
+        e = sput(e, "  colours "); iput(e, S->pal_n, 0);
         logs(line);
     }
 }
@@ -3043,14 +2551,10 @@ static void looks_load_one(int k, int *pal_next)
 /* (re)read Looks\SUB1 .. SUBn for the subs in use; cwd = game folder */
 static void looks_load(void)
 {
-    int k, pal_next = 0;
-    u8 *pal = (u8 *)A_CARCOLS;
+    int k;
     looks_unload();
     if (!pFindFirstFileA || !g_nsub) return;
-    while (pal_next < 256 && pal[pal_next * 4 + 3] == 0xFF) pal_next++;   /* the game's colours (alpha 255) */
-    pal_game = pal_next;
-    memcpy(pal_backup, pal + pal_game * 4, (256 - pal_game) * 4);
-    for (k = 0; k < g_nsub; k++) looks_load_one(k, &pal_next);
+    for (k = 0; k < g_nsub; k++) looks_load_one(k);
 }
 
 /* ------------------------------------------------------ SUB 1 .. SUB 9 editing */
@@ -3113,7 +2617,6 @@ static void drop_sub(int k)
     tmp = subs[k];
     if (tmp.data && pVirtualFree) pVirtualFree(tmp.data, 0, 0x8000);
     tmp.data = 0; tmp.len = 0; tmp.skin = 0; tmp.skin_size = 0; tmp.part_size = 0;
-    if (subs[k].skin) ((RwP1Fn)F_TEX_DESTROY)(subs[k].skin);
     for (i = k; i < g_nsub - 1; i++) subs[i] = subs[i + 1];
     subs[g_nsub - 1] = tmp;                        /* its frame tables are kept for reuse */
     g_nsub--;
@@ -4493,8 +3996,10 @@ __declspec(dllexport) int __cdecl RE_Init(void)
     orig_lookaround = hook_call(SITE_LOOKAROUND, (void *)hk_lookaround, "ProcessLookAroundCam");
     orig_display = hook_call(SITE_DISPLAY, (void *)hk_display, "CReplay::Display");
     orig_stdcam = hook_call(SITE_STDCAM, (void *)hk_stdcam, "ShouldStandardCameraBeProcessed");
-    /* SUB looks (txd / dff / carcols): ported in P5; player.bmp and
-       particle.cfg do not exist in SA (decision 3) */
+    /* SUB looks: .txd (default atomic render) and carcols.dat (SetEditableMaterials);
+       player.bmp and particle.cfg do not exist in SA (decision 3) */
+    install_atom_hook();
+    orig_editmat = hook_call(SITE_EDITMAT, (void *)hk_editmat, "SetEditableMaterials (sub carcols.dat colours)");
     orig_rwterm = hook_call(SITE_RWTERM, (void *)hk_rwterm, "game exit (before RenderWare closes)");
     orig_menuproc = hook_call(SITE_MENUPROC, (void *)hk_menuproc, "pause menu (Esc while typing)");
     orig_newped = hook_call(SITE_NEWPED, (void *)hk_newped, "replay PED_HEADER (clothes of a sub player)");

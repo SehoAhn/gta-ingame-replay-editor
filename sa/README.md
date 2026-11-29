@@ -15,7 +15,7 @@ Made by BigSmoke from [gtastunting.net](https://gtastunting.net).
 
 Requirements: GTA San Andreas **1.0 US** executable, CLEO 4 (with `IniFiles.cleo`).
 
-> San Andreas port in progress: SUB looks (`Looks\SUBn` folders) are not available yet.
+> San Andreas port in progress: `<model>.dff` in the SUB looks folders is not available yet (`.txd` and `carcols.dat` are).
 The mod writes a log to `CLEO\ReplayEditor\ReplayEditor.log`.
 
 ## Workflow
@@ -166,18 +166,16 @@ The files are not saved in the `.prj`, so changing the folder changes the look o
 
 | File | Effect |
 |---|---|
-| `player.bmp` | Skin of the sub player (like `models\generic\player.bmp`) |
-| `<model>.txd` (e.g. `pcj600.txd`) | Textures of the sub replay's vehicles / peds: every texture with the same name as one in the file is replaced |
-| `carcols.dat` | Only the `col` section (the colour list) is used: the sub vehicles' recorded colour numbers show the colours of this list |
-| `<model>.dff` (e.g. `pcj600.dff`, `player.dff`) | Model of the sub replay's vehicle / player: the sub uses its own copy of the model, the main replay keeps the normal one |
-| `particle.cfg` | (experimental) Values of `particle.cfg` for particles created by the sub replay: size, lifetime, movement... and the colour, including its fade from the start colour to the fade colour |
+| `<model>.txd` (e.g. `nrg500.txd`, or a clothes txd for the sub CJ) | Textures of the sub replay's vehicles / peds: every texture with the same name as one in the file is replaced |
+| `carcols.dat` | Only the `col` section (the colour list) is used: the sub vehicles' recorded colour numbers (0, 1, 2 … in the game's list) show the colours of this list instead |
+| `<model>.dff` | (not yet in the San Andreas version) |
 
 The status line of a SUB track lists its files in use (`LOOKS: ...`). Notes:
-- Transparent parts drawn later by the game (e.g. some glass) keep the normal textures.
-- Up to about 160 sub colours (all subs together) fit next to the game's colours; the game's colours are restored when the editor closes.
-- With `player.dff` the sub player is created as a normal ped using the copied model (the game's player object always uses the standard player model); `player.bmp` still applies.
-- `particle.cfg` must be a complete file like the game's `data\particle.cfg` (ending with the `;the end` line).
-- `ReplayEditor.log` lists what was loaded (`looks: ...` lines).
+- Textures are swapped every time the game draws a part of a sub vehicle / ped, including the transparent parts drawn later.
+- A sub CJ already wears the clothes recorded in its replay (each sub player keeps its own clothes).
+- `carcols.dat`: up to 128 colours per sub; colour numbers beyond the list keep the game's colour.
+- `player.bmp` and `particle.cfg` of the Vice City version do not exist in San Andreas.
+- `ReplayEditor.log` lists what was loaded (`looks SUBn: ...` lines).
 
 ### Keyframe types
 

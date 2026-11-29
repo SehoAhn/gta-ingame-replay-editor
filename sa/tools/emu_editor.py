@@ -143,6 +143,19 @@ call_rel(0x748E6B, 0x53C900); uc.mem_write(0x53C900, b"\xC3")
 # PlayBackThisFrameInterpolation PED_HEADER: call DealWithNewPedPacket 0x45CEA0 (pkt, 0, 0) at 0x45FC60
 call_rel(0x45FC60, 0x45CEA0)
 stub("NewPed", 0x45CEA0)
+# RW iterators copied from gta_sa.exe (self-contained loops)
+sys.path.insert(0, HERE)
+from sadis import Image as _SaImage  # noqa: E402
+_exe = _SaImage()
+uc.mem_write(0x74C790, _exe.rd(0x74C790, 0x3E))           # RpGeometryForAllMaterials
+uc.mem_write(0x749B70, _exe.rd(0x749B70, 0x39))           # RpClumpForAllAtomics
+# AtomicDefaultRenderCallBack 0x7491C0: push esi; mov esi, [esp+8]; (body = stub at +5) pop esi; ret
+uc.mem_write(0x7491C0, bytes.fromhex("568b742408"))
+stub("AtomBody", 0x7491C5); uc.mem_write(0x7491C5, bytes.fromhex("5ec3"))
+# CVehicle::SetupRender: call SetEditableMaterials 0x4C8430 (cdecl clump) at 0x6D662B
+call_rel(0x6D662B, 0x4C8430); stub("EditMat", 0x4C8430)
+for n, a in (("StreamOpen", 0x7ECEF0), ("StreamFind", 0x7ED2D0), ("TxdRead", 0x730FC0), ("StreamClose", 0x7ECE20)):
+    stub(n, a)
 # CGame::Process: call CMenuManager::Process 0x57B440 (thiscall, no args) at 0x53BF44
 call_rel(0x53BF44, 0x57B440); uc.mem_write(0x57B440, b"\xC3")
 stub("StdCam", 0x45C440)
@@ -359,6 +372,15 @@ def on_code(u, addr, size, _):
         ret = 1 if end else 0
     elif name == "CamDerived": pop = 8                       # thiscall (bool, bool)
     elif name == "NewPed": state["newped"] = (arg(0), arg(1), arg(2))
+    elif name == "AtomBody":                                 # what is drawn: the material's texture now
+        state["drawn_tex"] = rd32(rd32(rd32(rd32(rd32(esp + 8) + 0x18) + 0x20)))   # [esp] esi, [esp+4] ret, [esp+8] atomic
+    elif name == "EditMat":
+        state["editmat"] = bytes(uc.mem_read(0xB4E480, 128 * 4))
+    elif name == "StreamOpen":
+        nm = read_cstr(arg(2)); key = (fsstate["cwd"], nm)
+        ret = 0x388F00 if key in FS else 0; state["txd_open"] = nm
+    elif name == "StreamFind": ret = 1
+    elif name == "TxdRead": ret = FAKE_TXD
     elif name == "StdCam":   # game: playback + player in a vehicle + look-around idle -> 1
         ret = 1 if rd8(MODE) != 1 or rd32(0x97FAD0) == 0 else 0
     elif name == "PlayFromHD": play_from_hd()
@@ -1230,7 +1252,7 @@ frame([0x21]); frame()
 check("FRAME 61" in hudline("KEYFRAMES"), "key back on frame 61 without the sub: %s" % hudline("KEYFRAMES"))
 check("(SUB" not in hudline("KEYFRAMES"), "its sub removed: the key looks at the main player again")
 frs = slot_frames()
-check(not merged_ok(frs) and len(set(r[1] for fr in frs for t, r, _b in fr if t == 4)) == len(set(r[1] for f in pframes(rep_bufs) for t, _b, _o, r in f if t == 4)),
+check(not merged_ok(frs) and set(r[1] for fr in frs for t, r, _b in fr if t == 4) <= set(r[1] for f in pframes(rep_bufs) for t, _b, _o, r in f if t == 4),
       "without the sub only the main peds remain")
 exit_ed(); frame([0x75]); frame()                          # unsaved -> second F6
 # PLAY of the project with the sub
@@ -1304,7 +1326,63 @@ check("SELECTED 2" in hudline("KEYFRAMES") and "(SUB" not in hudline("KEYFRAMES"
 exit_ed(); frame([0x75]); frame()
 for _ in range(10): frame()
 
-# (SUB looks tests: P5 of the SA port)
+# ---------------- SUB looks: .txd texture swap and carcols.dat colours -----------
+LOOKS = "CLEO\\ReplayEditor\\Looks\\SUB1\\"
+FAKE_TXD, FAKE_TEX, ORIG_TEX = 0x388000, 0x388100, 0x388200
+wr32(FAKE_TXD + 8, FAKE_TEX + 8); wr32(FAKE_TXD + 12, FAKE_TEX + 8)    # texture list (one texture)
+wr32(FAKE_TEX + 8, FAKE_TXD + 8); wr32(FAKE_TEX + 12, FAKE_TXD + 8)
+uc.mem_write(FAKE_TEX + 0x10, b"Body\0"); uc.mem_write(ORIG_TEX + 0x10, b"body\0")
+FS[("root", LOOKS + "pcj600.txd")] = bytearray(b"txd"); touch(("root", LOOKS + "pcj600.txd"))
+FS[("root", LOOKS + "carcols.dat")] = bytearray(b"# test\r\ncol\r\n10,20,30\r\n40, 50, 60   # two\r\nend\r\ncar\r\npcj600, 1,1\r\nend\r\n")
+touch(("root", LOOKS + "carcols.dat"))
+game_tab = bytes(range(256)) * 2
+uc.mem_write(0xB4E480, game_tab)
+for _ in range(10): frame()
+open_from_menu(0, "replay.rep")
+frame([ord('N')]); frame(); pick_rep("old.rep")
+check(toast_with("SUB 1 ADDED") and state.get("txd_open") == LOOKS + "pcj600.txd", "SUB 1 looks: its .txd is read (%s)" % state.get("txd_open"))
+check("pcj600.txd" in hudline("START") and "carcols.dat" in hudline("START"), "status shows the looks in use: %s" % hudline("START"))
+frs = slot_frames()
+main_v = set(r[1] for f in pframes(rep_bufs) for t, _b, _o, r in f if t in VEHT)
+sub_v = sorted(set(r[1] for fr in frs for t, r, _b in fr if t in VEHT) - main_v)
+vmap = [struct.unpack("<i", bytes(uc.mem_read(0x97F680 + 4 * i, 4)))[0] for i in range(110)]
+SUBCLUMP, ATOM, GEOM, MATS, MAT = 0x389000, 0x38A000, 0x38B000, 0x38B100, 0x38B200
+slot = vmap[sub_v[0]]
+uc.mem_write(0x00384400 + slot, b"\x00")                    # that pool slot holds a vehicle
+wr32(0x00600000 + slot * 0xA18 + 0x18, SUBCLUMP); uc.mem_write(SUBCLUMP, b"\x02")
+wr32(ATOM + 0x3C, SUBCLUMP); wr32(ATOM + 0x18, GEOM); wr32(GEOM + 0x20, MATS); wr32(GEOM + 0x24, 1)
+wr32(MATS, MAT); wr32(MAT, ORIG_TEX)
+frame()                                                      # the sub clumps are collected after the playback
+def draw(atom):
+    uc.reg_write(UC_X86_REG_ESP, STACK - 4); wr32(STACK - 4, atom)
+    wr32(STACK - 8, 0x00210000); uc.mem_write(0x00210000, b"\xF4")
+    uc.reg_write(UC_X86_REG_ESP, STACK - 8)
+    state["drawn_tex"] = None
+    uc.emu_start(0x7491C0, 0x00210000)
+    return state["drawn_tex"], uc.reg_read(UC_X86_REG_ESP) == STACK - 4
+tex, ok = draw(ATOM)
+check(ok and tex == FAKE_TEX and rd32(MAT) == ORIG_TEX, "sub vehicle: its .txd texture (same name, any case) is drawn, the material gets its own back (%x)" % (tex or 0))
+wr32(ATOM + 0x3C, 0x38C000)
+tex, ok = draw(ATOM)
+check(ok and tex == ORIG_TEX, "other atomics: drawn with their own textures")
+wr32(ATOM + 0x3C, SUBCLUMP)
+def setup_render(clump, cols):
+    uc.mem_write(0xB4E3F0, bytes(cols))
+    uc.reg_write(UC_X86_REG_ESP, STACK - 4); wr32(STACK - 4, clump)
+    state["editmat"] = None
+    uc.emu_start(0x6D662B, 0x6D6630)
+    return state["editmat"]
+t = setup_render(SUBCLUMP, [0, 1, 5, 0])
+check(t and t[0:4] == bytes([10, 20, 30, 255]) and t[4:8] == bytes([40, 50, 60, 255]) and t[20:24] == game_tab[20:24]
+      and bytes(uc.mem_read(0xB4E480, 512)) == game_tab,
+      "sub vehicle: its carcols.dat colours during SetEditableMaterials, the game's table after")
+t = setup_render(0x38C000, [0, 1, 5, 0])
+check(t and t[0:8] == game_tab[0:8], "other vehicles: the game's colours")
+uc.mem_write(0x00384400 + slot, b"\x80")
+del FS[("root", LOOKS + "pcj600.txd")]; del FS[("root", LOOKS + "carcols.dat")]
+exit_ed(); frame([0x75]); frame()
+for _ in range(10): frame()
+
 
 # ---------------- DELETE PROJECT -----------------------------------------------
 for _ in range(10): frame()
