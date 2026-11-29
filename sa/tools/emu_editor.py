@@ -161,6 +161,11 @@ for n, a in (("StreamOpen", 0x7ECEF0), ("StreamFind", 0x7ED2D0), ("TxdRead", 0x7
     stub(n, a)
 uc.mem_write(0x38D480, b"\xB0\x06\xC3")                    # fake vehicle model info: GetModelType -> 6
 MI_DELETE = stub("MiDelete")                              # its DeleteRwObject (thiscall)
+# TriggerPlayback 0x156D59A / 0x156D5B5: call CCamera::Fade 0x50AC20 (black, then fade in)
+FADE_CALLS = (0x156D59A, 0x156D5B5)
+for a in FADE_CALLS: call_rel(a, 0x50AC20)
+def fade_bytes(): return [bytes(uc.mem_read(a, 5)) for a in FADE_CALLS]
+FADE_ORIG = fade_bytes()
 # CGame::Process: call CMenuManager::Process 0x57B440 (thiscall, no args) at 0x53BF44
 call_rel(0x53BF44, 0x57B440); uc.mem_write(0x57B440, b"\xC3")
 stub("StdCam", 0x45C440)
@@ -190,9 +195,9 @@ def interp(addr):
     """PlayBackThisFrameInterpolation 0x45F380 on the address {off, base, slot}
     at addr: plays the frame there and advances the address past its
     ENDOFFRAME. Returns (end reached, the frame's TIMER)."""
-    off, slot = rd32(addr), rd8(addr + 8)
+    off, slot, base = rd32(addr), rd8(addr + 8), rd32(addr + 4)
     tm = None
-    b = bytes(uc.mem_read(BUFFERS + slot * 100000, 100000))
+    b = bytes(uc.mem_read(base, 100000))
     while True:
         t = b[off] if off < 100000 else 0
         if t == 0:
@@ -220,6 +225,7 @@ def playback():
 
 def play_from_hd():
     import tempfile
+    state["fade_at_trigger"] = fade_bytes()
     name = read_cstr(rd32(0x46039C))
     data = FS.get(("docs", name))
     state["loads"] = state.get("loads", []) + [name]
@@ -372,6 +378,8 @@ def on_code(u, addr, size, _):
     elif name == "PlaybackThisFrame": ret = playback()
     elif name == "Interp":                                  # cdecl (addr *, float u, u32 *timer)
         state["partial"] = state.get("partial", 0) + 1
+        state["interp_at"] = (rd8(arg(0) + 8), rd32(arg(0)), struct.unpack("<f", bytes(uc.mem_read(esp + 8, 4)))[0])
+        state["interp_buf"] = bytes(uc.mem_read(rd32(arg(0) + 4) + rd32(arg(0)), 4096))
         end, tm = interp(arg(0))
         if arg(2) and tm is not None: wr32(arg(2), tm)
         ret = 1 if end else 0
@@ -404,6 +412,7 @@ def on_code(u, addr, size, _):
         wr8(MODE, 1)
         wr32(PB_OFF, 0); wr8(PB_SLOT, sl); wr32(PB_BASE, BUFFERS + sl * 100000)
         state["triggers"] = state.get("triggers", 0) + 1
+        state["fade_at_trigger"] = fade_bytes()
         uc.mem_write(0x97F680, b"\xff" * (4 * 110)); uc.mem_write(0x97F838, b"\xff" * (4 * 140))   # maps: none yet
     elif name == "StreamAll": state["streams"] += 1
     elif name == "Finish": wr8(MODE, 0)
@@ -550,9 +559,26 @@ check(names == ["replay.rep", "old.rep"], "list: .rep/.prj only, newest first: %
 check(rd8(MODE) == 1 and loaded_by("replay.rep"), "OPEN -> replay.rep loads it into the editor (%s)" % ("window" if LONG else "game loader"))
 check(rd32(0x46039C) == 0x859C60, "load operand restored after loading")
 check(toast_with("NEW PROJECT - replay.rep"), "toast: new project")
+SKIP = bytes.fromhex("83c4089090")
+check(state.get("fade_at_trigger") == [SKIP, SKIP] and fade_bytes() == FADE_ORIG,
+      "no fade-in: the camera fade calls are skipped for our trigger, restored after (stock F1/F3 keep it)")
 check(shown() == 0 and "PAUSED" in status_line(), "starts paused on frame 0: %s" % status_line())
 for _ in range(10): frame()
 check(shown() == 0, "stays paused")
+if not LONG:                                               # paused: the frame on screen is played again (vehicles stay put)
+    FRSTART = [(fr[0][1], fr[0][2]) for fr in pframes(rep_bufs)]
+    for _ in range(3): frame([0x27]); frame()
+    state["interp_at"] = None; frame()
+    PLAYERS = set(r[1] for fr in pframes(rep_bufs) for t, _b, _o, r in fr if t == 3 and r[4] == 0)
+    want = [raw for t, _b, _o, raw in list(pframes(rep_bufs))[shown()]
+            if not (t in (3, 4, 19) and (t == 19 or raw[1] in PLAYERS))]
+    got, q = [], state.get("interp_buf") or b""
+    while q and q[0] in SIZES:
+        got.append(q[:SIZES[q[0]]]); q = q[SIZES[q[0]]:]
+        if got[-1][0] == 8: break
+    check(state["interp_at"] and state["interp_at"][2] == 1.0 and got == want and PLAYERS,
+          "paused: frame %d is played again every frame, without the player's packets (players %s, %d packets)" % (shown(), sorted(PLAYERS), len(got)))
+    for _ in range(3): frame([0x25]); frame()
 # paused, no time keys: the game's clock must not run on (CClock::Update keeps advancing it)
 def rec_clock(fr):
     c = [raw for t, _b, _o, raw in list(pframes(rep_bufs))[fr] if t == 6][0]

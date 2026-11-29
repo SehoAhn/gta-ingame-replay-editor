@@ -465,11 +465,13 @@ static int sub_rel(int k, int j) { Sub *S = &subs[k]; return (int)(S->ftime[j] -
 /* project frame table from the main table (mt, mnf) and the subs: the main
    frames plus every sub frame before the main start / after the main end
    (all subs merged by time, equal moments once) */
+static int g_players_ok;
 static int build_project(void)
 {
     static int tl[MAXF];
     int i, k, p, n = 0, pre = 0, pass, mend, tmin, js[MAXSUB];
     u32 base;
+    g_players_ok = 0;                              /* is_player: built again when needed */
     if (!g_nsub) {
         nfr = mnf; g_pre = 0;
         for (i = 0; i < mnf; i++) { fr_time[i] = mt[i]; pm[i] = pmc[i] = i; }
@@ -1637,12 +1639,44 @@ static void build_pool_maps(void)
     map_pool(A_PEDPOOL_P, 0x7C4, PED_POOL, (int *)A_PED_MAP, up);
 }
 
+/* TriggerPlayback ends with TheCamera.Fade(0, 0) (black) and Fade(1.5, 1)
+   (fade in over 1.5 s): calls to CCamera::Fade 0x50AC20 (thiscall, ret 8) at
+   0x156D59A / 0x156D5B5. For our playbacks (F6 PLAY, the editor) they are
+   replaced by "add esp, 8" for the call; stock F1 / F3 keep the fade. */
+#define SITE_FADE1 0x156D59A
+#define SITE_FADE2 0x156D5B5
+static int fade_off(int off)
+{
+    static const u8 SKIP[5] = { 0x83, 0xC4, 0x08, 0x90, 0x90 };
+    static u8 orig[2][5];
+    static int saved;
+    u32 sites[2] = { SITE_FADE1, SITE_FADE2 }, old;
+    int i, k;
+    for (i = 0; i < 2; i++) {
+        u8 *q = (u8 *)sites[i];
+        if (!saved) {
+            if (q[0] != 0xE8 || (u32)(sites[i] + 5 + *(int *)(q + 1)) != 0x50AC20) { logs("fade: unexpected bytes, kept"); return 0; }
+            memcpy(orig[i], q, 5);
+        }
+    }
+    saved = 1;
+    for (i = 0; i < 2; i++) {
+        u8 *q = (u8 *)sites[i];
+        if (!pVirtualProtect(q, 5, 0x40, &old)) return 0;
+        for (k = 0; k < 5; k++) q[k] = off ? SKIP[k] : orig[i][k];
+        pVirtualProtect(q, 5, old, &old);
+    }
+    return 1;
+}
+
 /* window mode: start the playback like PlayReplayFromHD does after loading */
 static int start_window(void)
 {
     float z = 0.0f;
     if (!fill_window(0)) return 0;
+    fade_off(1);
     ((TrigFn)F_TRIGGER)(0, z, z, z, 0);
+    fade_off(0);
     if (G8(A_MODE) == 1) build_pool_maps();
     G8(A_PLAYING_HD) = 1;
     G8(A_LOOK_ALLOWED) = 1;
@@ -2048,7 +2082,9 @@ static int play_file(const char *name)
     if (bad) { error_name(bad, name); return 0; }
     scopy(g_loadname, name, sizeof(g_loadname));
     if (!set_load_operand((u32)g_loadname)) { error_name("COULD NOT LOAD REPLAY ", name); return 0; }
-    ((vfn)F_PLAYFROMHD)();
+    fade_off(1);
+    ((vfn)F_PLAYFROMHD)();                         /* -> TriggerPlayback */
+    fade_off(0);
     set_load_operand(A_REPLAY_REP);
     if (G8(A_MODE) != 1) { error_name("COULD NOT LOAD REPLAY ", name); return 0; }
     return 1;
@@ -3516,6 +3552,76 @@ static char __cdecl hk_stdcam(void)
     return ((BoolFn)orig_stdcam)();
 }
 
+/* the game slot / offset where frame f begins; 0 = not in the slots */
+static int frame_addr(int f, u32 *slot, u32 *off)
+{
+    int k;
+    if (f < 0 || f >= nfr) return 0;
+    if (g_win) {
+        if (f < w0 || f >= w1) return 0;
+        *slot = lw_slot[f]; *off = lw_off[f];
+        return 1;
+    }
+    *slot = fr_slot[f]; *off = fr_off[f];          /* direct: chunk c = slot c */
+    for (k = 0; k < nch && k < 8; k++)
+        if (slot_tail_frame[k] == f && slot_tail_off[k] != 0xFFFFFFFF) { *slot = (u32)k; *off = slot_tail_off[k]; break; }
+    return 1;
+}
+
+/* While paused the frame on screen is played again every game frame:
+   without it, vehicles other than the player's slowly rise while nothing
+   updates them. The frame is copied from the game's slots without the
+   players' packets (PED_HEADER of ped type 0 + its CLOTHES, PED_UPDATE)
+   and played from the copy. Slow motion: blended again by g_cnt / g_div
+   towards the next frame. */
+static u8 is_player[256];                  /* project ped indices of the main / sub players */
+static void find_players(void)
+{
+    int f, i, n, k;
+    memset(is_player, 0, sizeof(is_player));
+    for (f = 0; f < mnf; f++) {
+        n = frame_packets(f, g_pk, MAXPK);
+        for (i = 0; i < n; i++) if (g_pk[i][0] == 3 && g_pk[i][4] == 0) is_player[g_pk[i][1]] = 1;
+    }
+    for (k = 0; k < g_nsub; k++)
+        for (f = 0; f < subs[k].nf; f++) {
+            n = sub_packets(k, f, g_spk, MAXPK);
+            for (i = 0; i < n; i++)
+                if (g_spk[i][0] == 3 && g_spk[i][4] == 0 && subs[k].pmap[g_spk[i][1]] != 0xFF) is_player[subs[k].pmap[g_spk[i][1]]] = 1;
+        }
+    g_players_ok = 1;
+}
+static u8 hold_buf[0x40000];
+static int hold_one(int f, float u)
+{
+    u32 slot, off, a[3];
+    int n, i, len = 0;
+    if (!frame_addr(f, &slot, &off)) return 0;
+    n = walk_packets((u8 *)A_BUFFERS - 8, 8, (int)slot, off, g_pk, MAXPK);   /* the game's slots */
+    if (n <= 0) return 0;
+    for (i = 0; i < n; i++) {
+        u8 t = g_pk[i][0];
+        int sz = PKT_SIZE[t];
+        if ((t == 3 || t == 4) && is_player[g_pk[i][1]]) {
+            if (t == 3 && i + 1 < n && g_pk[i + 1][0] == 19) i++;          /* its CLOTHES too */
+            continue;
+        }
+        if (len + sz > (int)sizeof(hold_buf)) return 0;
+        memcpy(hold_buf + len, g_pk[i], sz); len += sz;
+    }
+    if (!len || hold_buf[len - 4] != 8) return 0;                        /* ends with ENDOFFRAME */
+    a[0] = 0; a[1] = (u32)hold_buf; a[2] = slot;
+    ((InterpFn)F_INTERP)(a, u, 0);
+    return 1;
+}
+static void hold_frame(int c)
+{
+    if (c <= 0) return;
+    if (!g_players_ok) find_players();
+    if (!hold_one(c - 1, 1.0f)) return;
+    if (g_div > 1 && g_cnt > 0 && c < nfr) hold_one(c, (float)g_cnt / (float)g_div);
+}
+
 static void __cdecl hk_playback(void)
 {
     int c, i;
@@ -3532,7 +3638,7 @@ static void __cdecl hk_playback(void)
     /* never let the game reach the end of the data: it would finish playback.
        With slow motion the game also reads the frame after the current one. */
     if (c >= nfr || (g_div > 1 && c >= nfr - 1) || c > ed.limit) ed.paused = 1;
-    if (ed.paused) { editor_camera(); return; }
+    if (ed.paused) { hold_frame(c); editor_camera(); return; }
     for (i = 0; i < SPEED_REP[ed.speed]; i++) {
         c = cur_index();
         if (g_win && c >= 0 && c < nfr && w1 < nfr && c >= w1 - 2) { window_goto(c); c = cur_index(); }
