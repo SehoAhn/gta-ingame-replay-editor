@@ -3,3 +3,4 @@ __pycache__/
 vc/native/obj/
 *.bak
 .gitkeep
+sa/native/obj/

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SA 리플레이 에디터 플랜</title>
+<style>
+:root { --bg:#fbfaf7; --fg:#1f2328; --muted:#5f6670; --line:#dcd8cf; --card:#ffffff; --rec:#e9f3e6; --recb:#5a9a4a; --code:#f1efe9; --warn:#fff4e0; --warnb:#c98a1b; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#16181b; --fg:#e6e6e3; --muted:#a0a6ad; --line:#33373d; --card:#1e2125; --rec:#1f2d1d; --recb:#7dbb6c; --code:#262a2f; --warn:#2e2614; --warnb:#d9a441; } }
+:root[data-theme="dark"] { --bg:#16181b; --fg:#e6e6e3; --muted:#a0a6ad; --line:#33373d; --card:#1e2125; --rec:#1f2d1d; --recb:#7dbb6c; --code:#262a2f; --warn:#2e2614; --warnb:#d9a441; }
+body { background:var(--bg); color:var(--fg); font:15px/1.65 system-ui, "Malgun Gothic", sans-serif; margin:0; padding:24px 16px 64px; }
+main { max-width:900px; margin:0 auto; }
+h1 { font-size:24px; margin:0 0 4px; }
+h2 { font-size:18px; margin:32px 0 8px; padding-bottom:4px; border-bottom:1px solid var(--line); }
+h3 { font-size:15px; margin:18px 0 6px; }
+.sub { color:var(--muted); margin:0 0 20px; }
+code { background:var(--code); padding:1px 5px; border-radius:4px; font-size:13px; }
+table { border-collapse:collapse; width:100%; margin:8px 0; font-size:14px; display:block; overflow-x:auto; }
+th, td { border:1px solid var(--line); padding:6px 8px; text-align:left; vertical-align:top; }
+th { background:var(--code); }
+.card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin:12px 0; }
+.opt { margin:6px 0; padding:6px 10px; border-left:3px solid var(--line); }
+.opt.rec { background:var(--rec); border-left-color:var(--recb); }
+.tag { font-size:12px; font-weight:600; color:var(--recb); margin-left:6px; }
+.warn { background:var(--warn); border-left:3px solid var(--warnb); padding:8px 12px; margin:10px 0; }
+ul, ol { padding-left:22px; }
+.muted { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+<h1>GTA San Andreas용 Replay Editor 플랜</h1>
+<p class="sub">대상: <code>sa/</code> 폴더 · 게임 <code>D:\GTA San Andreas</code> · 목표: VC v1.03의 모든 기능을 SA에서 제공</p>
+
+<h2>1. 현재 확인된 사항</h2>
+<table>
+<tr><th>항목</th><th>내용</th></tr>
+<tr><td>실행 파일</td><td><code>gta_sa.exe</code> 14,383,616 bytes, <b>1.0 US (HOODLUM)</b> — <code>0x82457C = 0x94BF</code>로 확인. 커뮤니티 자료(plugin-sdk, gta-reversed)의 주소가 이 버전 기준이라 RE 근거가 풍부합니다.</td></tr>
+<tr><td>설치된 모드</td><td>CLEO 4 (<code>CLEO.asi</code>), modloader, SA-MP (<code>samp.dll</code>), ENB 설정 파일, <code>_noDEP.asi</code></td></tr>
+<tr><td>리플레이 파일</td><td><code>Documents\GTA San Andreas User Files</code>에 11개. 헤더 <code>GtaSA29\0</code>, 크기 300,008 ~ 600,008 bytes(100,000 bytes 버퍼 3~6개) → VC처럼 "8바이트 헤더 + 100KB 버퍼" 구조로 보입니다.</td></tr>
+<tr><td>저장소</td><td><code>sa/</code>는 비어 있습니다. VC는 <code>vc/native/replayeditor.c</code>(약 4,300줄) + <code>build.py</code> + <code>scm.py</code>(CLEO 로더 생성) + <code>tools/</code>(파서, 에뮬레이터).</td></tr>
+</table>
+
+<h2>2. VC → SA에서 달라지는 것</h2>
+<table>
+<tr><th>영역</th><th>VC</th><th>SA에서 할 일</th></tr>
+<tr><td>리플레이 패킷</td><td>12종 (VEHICLE, BIKE, PED_HEADER, PED_UPDATE, GENERAL …)</td><td>SA는 종류가 더 많습니다 (BMX, HELI, PLANE, TRAIN, CLOTHES, DELETED_VEH/PED 등으로 알려져 있음). 종류와 크기를 RE로 확정하고, 사용자 리플레이 11개로 파서를 검증합니다. 프레임 표, 트림, 긴 리플레이 윈도우, 서브 병합이 모두 이 정보에 의존합니다.</td></tr>
+<tr><td>게임 주소</td><td>VC 1.0 주소 약 100개 (CReplay, CCamera, CPad, CFont, CSprite2d, 날씨/시간, 풀, 스트리밍 …)</td><td>SA 1.0 US 주소로 전부 다시 찾습니다. 함수 호출 규약과 구조체 오프셋도 다릅니다.</td></tr>
+<tr><td>훅 지점</td><td>CReplay::Update, PlaybackThisFrame, LookAround, Display, StdCam, 렌더 지연, 파티클, 종료, 일시정지 메뉴 등 12곳</td><td>같은 역할을 하는 SA 호출 지점을 찾습니다.</td></tr>
+<tr><td>날씨 / 시간</td><td>7종</td><td>SA는 날씨가 20종 이상입니다. 이름 목록과 키 순환을 SA 기준으로 바꿉니다.</td></tr>
+<tr><td>플레이어 외형</td><td>player.bmp 스킨</td><td>SA의 CJ는 옷 시스템(CLOTHES 패킷)을 씁니다 → <b>결정 3</b></td></tr>
+<tr><td>파티클</td><td>particle.cfg</td><td>SA는 FX 시스템(effects.fxp)이라 particle.cfg가 없습니다 → <b>결정 3</b></td></tr>
+<tr><td>CLEO 로더</td><td>III.VC.CLEO용 .cs</td><td>CLEO 4용 .cs (DLL 로드 opcode 0AA2 / 0AA7). 컴파일 형식을 확인하고 <code>scm.py</code>를 SA용으로 맞춥니다.</td></tr>
+<tr><td>에뮬레이터</td><td>gta-vc.exe 위의 Unicorn 검증</td><td>gta_sa.exe용으로 다시 만듭니다 (메모리 맵, 스텁, 사용자 SA 리플레이).</td></tr>
+<tr><td>기타</td><td>—</td><td>SA-MP 실행 중 처리(<b>결정 5</b>), 기본 키(F1~F3 등) 충돌 확인, 미션 중 열기 경고, 실내(interior) 리플레이 처리 확인</td></tr>
+</table>
+
+<h2>3. 기능 범위 (VC v1.03 기준 전부)</h2>
+<table>
+<tr><th>그룹</th><th>기능</th></tr>
+<tr><td>메뉴 (F6)</td><td>OPEN IN REPLAY EDITOR, PLAY REPLAY(.rep / .prj), DELETE PROJECT, 최신순 목록, FIND(F), RENAME(R), 입력 중 Esc 차단</td></tr>
+<tr><td>재생</td><td>재생/일시정지, 프레임·1초 이동, 시작/끝 마크 이동, 속도 0.25×~4×, 긴 리플레이(8 버퍼 초과) 메모리 재생</td></tr>
+<tr><td>카메라</td><td>자유 카메라(WASD/QE, 마우스, 롤, FOV), 키프레임 5종 타입, 타겟 플레이어(Shift+T), 보간 7종(B / Shift+B), 미리보기(P)</td></tr>
+<tr><td>트랙</td><td>CAMERA / WEATHER / TIME / SUB 1~9 레인, 키 추가·삭제·이동([ ])·선택</td></tr>
+<tr><td>서브 리플레이</td><td>최대 9개 동시 재생, 시간 이동, 교체, 삭제, 프로젝트 길이 확장, .prj에 포함 저장</td></tr>
+<tr><td>SUB 외형</td><td>txd 텍스처 교체, dff 모델 교체, carcols 색상, 플레이어 외형 / 파티클 (결정 3)</td></tr>
+<tr><td>프로젝트</td><td>F7 저장 / F8 다른 이름 저장, 원본 리플레이 포함, 저장 안 한 변경 확인, 트림</td></tr>
+<tr><td>설정 (ini)</td><td>LOOKAROUND 옵션, FONT_SCALE, 메뉴/저장 키 설정과 중복 검사</td></tr>
+<tr><td>기타</td><td>도움말(H), 상태 줄, 토스트, 로그 파일, 리플레이 중 키 입력 차단, 게임 종료 시 정리</td></tr>
+</table>
+
+<h2>4. 단계별 진행</h2>
+<p>각 단계가 끝날 때마다 에뮬레이터 검증 + 인게임 테스트를 요청드립니다. P0 결과에 따라 이후 단계 내용이 바뀔 수 있으며, 그때 다시 말씀드립니다.</p>
+<table>
+<tr><th>단계</th><th>내용</th><th>인게임 확인</th></tr>
+<tr><td><b>P0</b> RE 조사</td><td>
+  <ul>
+    <li>CReplay(모드, 버퍼, 상태, 저장/불러오기, 재생, 녹화 시 게임 상태 보관/복원) 함수와 변수</li>
+    <li>패킷 종류·크기·필드(플레이어 위치, 풀 인덱스, 시간, 날씨, 시계), 프레임 끝, 버퍼 경계 규칙</li>
+    <li>훅 지점 12곳의 SA 대응, CCamera / CPad / CFont / CSprite2d / 날씨 / 시계 / 풀 / 모델 / txd 주소</li>
+    <li>SA의 기본 리플레이 키(저장·재생)와 F6~F8 충돌 여부</li>
+    <li><code>sa/tools/repparse.py</code>로 사용자 리플레이 11개 전부 파싱 성공</li>
+    <li>결과물: 주소 표와 패킷 표 (메모리 + 코드 주석)</li>
+  </ul></td><td>—</td></tr>
+<tr><td><b>P1</b> 뼈대</td><td>CLEO 4 로더 + DLL 로드, 로그, F6 메뉴와 파일 목록(FIND / RENAME / DELETE), PLAY .rep, 입력 차단, 게임 종료 정리, ini</td><td>메뉴, 목록, 재생</td></tr>
+<tr><td><b>P2</b> 에디터 핵심</td><td>타임라인과 HUD, 재생 제어와 탐색, 자유 카메라, 키프레임 5종 + 보간 7종 + 타겟(메인), 트림, F7 / F8 저장과 불러오기, PLAY .prj, 긴 리플레이 윈도우 재생</td><td>카메라 편집, 저장/재생</td></tr>
+<tr><td><b>P3</b> 날씨 / 시간</td><td>WEATHER / TIME 트랙, SA 날씨 목록, 보간</td><td>날씨 전환, 타임랩스</td></tr>
+<tr><td><b>P4</b> 서브 리플레이</td><td>SA 패킷 기준 병합(풀 인덱스 재배치, 차량 종류별 패킷), 최대 9개, 이동/교체/삭제, 프로젝트 확장, 타겟 플레이어(Shift+T)</td><td>두 명 이상 동시 재생</td></tr>
+<tr><td><b>P5</b> SUB 외형</td><td>txd, dff, carcols, 결정 3의 플레이어 외형 / 파티클 처리</td><td>서브별 외형</td></tr>
+<tr><td><b>P6</b> 마무리</td><td>README(SA판), 도움말, 사용자 리플레이 11개 전체 에뮬레이터 통과, 배포 폴더 <code>sa/dist/CLEO</code></td><td>전체 회귀</td></tr>
+</table>
+
+<div class="warn"><b>위험 요소</b>
+<ul>
+  <li>SA 리플레이는 VC보다 기록 항목이 많아 서브 병합(P4)이 가장 어렵습니다. 특히 비행기 / 헬기 / 기차, 옷 정보, 삭제 패킷.</li>
+  <li>HOODLUM 실행 파일은 일부 코드가 별도 섹션에 있어서 훅 지점을 찾을 때 주의가 필요합니다.</li>
+  <li>ENB, modloader, 기타 ASI가 같은 지점을 훅하면 충돌할 수 있습니다. 훅 시 원래 바이트를 확인하고, 다르면 로그를 남기고 그 기능만 끕니다.</li>
+  <li>작업량은 VC 전체 개발에 가깝습니다. 단계별로 나눠 진행합니다.</li>
+</ul></div>
+
+<h2>5. 결정 항목</h2>
+
+<div class="card">
+<h3>결정 1. 코드 구조</h3>
+<div class="opt rec"><b>A. VC 소스를 sa/로 복사해서 SA용으로 수정 (fork)</b><span class="tag">권장</span><br>VC 코드는 주소·패킷 구조와 강하게 엮여 있어서, 공통화하면 VC 쪽 회귀 위험이 큽니다. 두 게임을 따로 고치고 따로 테스트할 수 있습니다. 대신 이후 기능 추가는 양쪽에 각각 넣어야 합니다.</div>
+<div class="opt"><b>B. 공통 코어 + 게임별 주소/패킷 계층</b><br>장기적으로 중복이 없지만, 지금 VC 코드를 크게 재구성해야 하고 VC도 다시 전부 검증해야 합니다.</div>
+</div>
+
+<div class="card">
+<h3>결정 2. 프로젝트 파일</h3>
+<div class="opt rec"><b>A. SA 전용 형식 (확장자 .prj 그대로, 헤더 매직을 SA용으로 구분)</b><span class="tag">권장</span><br>VC .prj를 SA에서 열면 "VC 프로젝트" 오류를 보여줍니다 (반대도 마찬가지). 리플레이 자체가 게임마다 달라 호환은 의미가 없습니다.</div>
+<div class="opt"><b>B. 확장자도 구분 (예: .saprj)</b><br>탐색기에서 바로 구분되지만, 문서와 메뉴 문구가 VC와 달라집니다.</div>
+</div>
+
+<div class="card">
+<h3>결정 3. SA에 그대로 옮길 수 없는 SUB 외형 기능</h3>
+<div class="opt rec"><b>A. txd / dff / carcols는 옮기고, player.bmp와 particle.cfg는 제외</b><span class="tag">권장</span><br>SA의 서브 CJ는 리플레이에 기록된 옷(CLOTHES 패킷)으로 이미 각자 다르게 보이고, 다른 외형이 필요하면 <code>player.dff</code>나 ped 모델 dff로 바꿀 수 있습니다. SA에는 particle.cfg가 없습니다(FX 시스템).</div>
+<div class="opt"><b>B. SA 대체 기능을 새로 만듦</b><br>예: 서브별 옷 지정 파일, effects.fxp 기반 이펙트 교체. 조사와 구현 범위가 크게 늘어납니다. 필요하면 P6 이후 별도 플랜으로.</div>
+</div>
+
+<div class="card">
+<h3>결정 4. 기본 키</h3>
+<div class="opt rec"><b>A. VC와 같은 F6 / F7 / F8, ini에서 변경 가능</b><span class="tag">권장</span><br>P0에서 SA 기본 키와 충돌하는지 확인하고, 충돌하면 다시 말씀드립니다. 에디터 안의 문자 키(WASD, K, T, B …)도 VC와 같게 둡니다.</div>
+<div class="opt"><b>B. SA용으로 새로 배치</b><br>SA 조작 습관에 맞출 수 있지만 VC 사용자 경험과 달라집니다.</div>
+</div>
+
+<div class="card">
+<h3>결정 5. SA-MP</h3>
+<div class="opt rec"><b>A. SA-MP(samp.dll)가 로드되어 있으면 모드를 끄고 로그만 남김</b><span class="tag">권장</span><br>멀티플레이 중 리플레이를 바꾸면 크래시나 접속 끊김 위험이 있습니다. 싱글플레이 전용으로 둡니다.</div>
+<div class="opt"><b>B. 검사하지 않음</b><br>SA-MP 환경에서는 동작을 보장하지 않습니다.</div>
+</div>
+
+<div class="card">
+<h3>결정 6. SA판 버전 번호</h3>
+<div class="opt rec"><b>A. v1.00부터 따로 시작</b><span class="tag">권장</span><br>SA판 변경 기록을 따로 관리합니다. README에 "VC v1.03 기능 기준"이라고 적습니다.</div>
+<div class="opt"><b>B. VC와 같은 번호(v1.03)로 시작</b><br>기능 수준이 같다는 게 바로 보이지만, 이후 두 판의 번호가 엇갈리기 쉽습니다.</div>
+</div>
+
+<h2>6. 폴더 구성 (결정 1-A 기준)</h2>
+<table>
+<tr><th>경로</th><th>내용</th></tr>
+<tr><td><code>sa/native/replayeditor.c</code></td><td>SA용 DLL 소스 (VC에서 복사 후 수정)</td></tr>
+<tr><td><code>sa/build.py</code>, <code>sa/scm.py</code></td><td>빌드, CLEO 4 로더 생성. 출력은 <code>D:\GTA San Andreas\CLEO</code>와 <code>sa/dist/CLEO</code></td></tr>
+<tr><td><code>sa/tools/</code></td><td><code>repparse.py</code>(SA 패킷), <code>emu_editor.py</code>(gta_sa.exe 에뮬레이터 검증), 병합/트림 도구</td></tr>
+<tr><td><code>sa/README.md</code></td><td>SA판 설명서</td></tr>
+</table>
+<p class="muted">커밋은 지금까지처럼 main에, 요청하실 때만 합니다. 단계가 끝날 때마다 커밋 여부를 여쭙겠습니다.</p>
+</main>
+</body>
+</html>
