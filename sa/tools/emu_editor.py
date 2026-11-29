@@ -23,7 +23,7 @@ from repparse import load  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DLL = os.path.join(HERE, "..", "native", "obj", "ReplayEditor.dll")   # freshly built
-from repparse import SIZES  # noqa: E402
+from repparse import SIZES, frames as _rframes  # noqa: E402
 
 MODE, BUFSTATUS, BUFFERS = 0xA43088, 0x97FB7C, 0x97FB88
 PB_OFF, PB_BASE, PB_SLOT = 0x97FB64, 0x97FB68, 0x97FB6C
@@ -140,6 +140,9 @@ call_rel(0x53E28E, 0x45C210); uc.mem_write(0x53E293, b"\xF4")
 call_rel(0x53C0F6, 0x45C440); uc.mem_write(0x53C0FB, b"\xF4")
 # game exit: call CGame::ShutDown 0x53C900 at 0x748E6B (ShutDown itself = ret here)
 call_rel(0x748E6B, 0x53C900); uc.mem_write(0x53C900, b"\xC3")
+# PlayBackThisFrameInterpolation PED_HEADER: call DealWithNewPedPacket 0x45CEA0 (pkt, 0, 0) at 0x45FC60
+call_rel(0x45FC60, 0x45CEA0)
+stub("NewPed", 0x45CEA0)
 # CGame::Process: call CMenuManager::Process 0x57B440 (thiscall, no args) at 0x53BF44
 call_rel(0x53BF44, 0x57B440); uc.mem_write(0x57B440, b"\xC3")
 stub("StdCam", 0x45C440)
@@ -147,6 +150,12 @@ STDCAM_POS = (9999.0, 9999.0, 9999.0)   # what the live car camera would show
 wr8(0x8A6160, 1)                                    # replays enabled (CReplay::Update checks it)
 wr32(0xC17044, 1920); wr32(0xC17048, 1080)          # screen size
 pad_area = 0x00380000
+# CPools: ped / vehicle pool structs {objects, flags, size}, every slot free (flag 0x80)
+PEDPOOL, VEHPOOL = 0x00384000, 0x00384100
+wr32(PEDPOOL, 0x00500000); wr32(PEDPOOL + 4, 0x00384200); wr32(PEDPOOL + 8, 140)
+wr32(VEHPOOL, 0x00600000); wr32(VEHPOOL + 4, 0x00384400); wr32(VEHPOOL + 8, 110)
+uc.mem_write(0x00384200, b"\x80" * 140); uc.mem_write(0x00384400, b"\x80" * 110)
+wr32(0xB74490, PEDPOOL); wr32(0xB74494, VEHPOOL)
 
 keys = set()
 state = {"finished": False, "plays": 0, "text": [], "timers": [], "streams": 0}
@@ -215,6 +224,21 @@ def play_from_hd():
         s = (s + 1) & 7
     wr8(MODE, 1)
     wr32(PB_OFF, 0); wr8(PB_SLOT, s); wr32(PB_BASE, BUFFERS + s * 100000)
+    game_maps(bufs)
+
+def game_maps(bufs):
+    """TriggerPlayback 0x45EFA0 / 0x45EF20: recorded indices found in the slots -> free pool slots in order"""
+    uv, up = set(), set()
+    for fr in _rframes(bufs):
+        for t, _b, _o, raw in fr:
+            if t in (1, 2, 15, 16, 17, 18): uv.add(raw[1])
+            elif t in (3, 4): up.add(raw[1])
+            if t == 4 and raw[3]: uv.add(raw[3] - 1)
+    for base, n, used in ((0x97F680, 110, uv), (0x97F838, 140, up)):
+        m = [-1] * n
+        for slot, r in enumerate(sorted(used)):
+            if r < n: m[r] = slot
+        uc.mem_write(base, struct.pack("<%di" % n, *m))
 
 def read_cstr(a, wide=False):
     out = []
@@ -334,6 +358,7 @@ def on_code(u, addr, size, _):
         if arg(2) and tm is not None: wr32(arg(2), tm)
         ret = 1 if end else 0
     elif name == "CamDerived": pop = 8                       # thiscall (bool, bool)
+    elif name == "NewPed": state["newped"] = (arg(0), arg(1), arg(2))
     elif name == "StdCam":   # game: playback + player in a vehicle + look-around idle -> 1
         ret = 1 if rd8(MODE) != 1 or rd32(0x97FAD0) == 0 else 0
     elif name == "PlayFromHD": play_from_hd()
@@ -344,6 +369,7 @@ def on_code(u, addr, size, _):
         wr8(MODE, 1)
         wr32(PB_OFF, 0); wr8(PB_SLOT, sl); wr32(PB_BASE, BUFFERS + sl * 100000)
         state["triggers"] = state.get("triggers", 0) + 1
+        uc.mem_write(0x97F680, b"\xff" * (4 * 110)); uc.mem_write(0x97F838, b"\xff" * (4 * 140))   # maps: none yet
     elif name == "StreamAll": state["streams"] += 1
     elif name == "Finish": wr8(MODE, 0)
     elif name == "GetPad": ret = pad_area
@@ -423,6 +449,22 @@ def toast_with(prefix):
     return [t for t in state["text"] if t.startswith(prefix)]
 print("RE_Init ->", ret_call(RE_INIT), "| second call ->", ret_call(RE_INIT))
 check(state.get("pinned") == 5, "RE_Init pins the DLL (CLEO 4 frees script libraries on reset)")
+def new_ped(pkt):                                  # what the playback does: DealWithNewPedPacket(pkt, 0, 0)
+    a = 0x00386000
+    uc.mem_write(a, pkt)
+    uc.reg_write(UC_X86_REG_ESP, STACK - 12)
+    wr32(STACK - 12, a); wr32(STACK - 8, 0); wr32(STACK - 4, 0)
+    state["newped"] = None
+    uc.emu_start(0x45FC60, 0x45FC65)
+    return state["newped"], uc.reg_read(UC_X86_REG_ESP) == STACK - 12
+hdr_player = bytes([3, 5, 0, 0, 0, 0, 0, 0]) + bytes([19]) + bytes(119)
+hdr_civ = bytes([3, 6, 7, 0, 4, 0, 0, 0]) + bytes([4]) + bytes(51)
+r, ok = new_ped(hdr_player)
+check(ok and r == (0x00386000, 0, 0x00386008), "sub player PED_HEADER: the CLOTHES packet after it is passed %s" % (r,))
+r, ok = new_ped(hdr_civ)
+check(ok and r == (0x00386000, 0, 0), "civilian PED_HEADER: passed unchanged %s" % (r,))
+r, ok = new_ped(bytes([3, 5, 0, 0, 0, 0, 0, 0]) + bytes([4]) + bytes(51))
+check(ok and r is None, "player PED_HEADER without CLOTHES: not created (would crash)")
 if os.environ.get("EMU_KEYS"):
     lg = bytes(FS.get(("root", "CLEO\ReplayEditor\ReplayEditor.log"), b"")).decode("latin-1")
     print("  log:", [l for l in lg.splitlines() if l.startswith("keys:") or "keys:" in l])
@@ -983,12 +1025,287 @@ rows = [t for t in state["text"] if t.endswith(" KB")]
 check(len(rows) == len(list_names()) and not any("PROJECT" in t or "REPLAY" in t or "KEYS" in t for t in state["text"][1:]),
       "every row (.rep and .prj) shows only size + date: %s" % rows[:4])
 frame([0x75]); frame()
-# (SUB replays / looks tests: P4 / P5 of the SA port)
+# ---------------- SUB 1 (second replay merged into the project) -----------------
+from repparse import frames as _frames
+def slot_frames():
+    """frames in the game's slots, in play order (status 1 slots then the status 2 one)"""
+    st = [rd8(BUFSTATUS + i) for i in range(8)]
+    order = [i for i in range(8) if st[i] == 1] + [i for i in range(8) if st[i] == 2]
+    out = []
+    for i in order:
+        b = bytes(uc.mem_read(BUFFERS + i * 100000, 100000))
+        for fr in _frames([b]):
+            out.append([(t, raw, i) for t, _b, _o, raw in fr])
+    return out
+VEHT = (1, 2, 15, 16, 17, 18)
+def merged_ok(frs):
+    """one GENERAL/CLOCK/WEATHER/TIMER per frame, one packet per entity, indices inside the
+    pools, PED_HEADER (+ CLOTHES for the player) before a ped's first PED_UPDATE in every buffer"""
+    errs = []
+    seen, last_buf = set(), None
+    for k, fr in enumerate(frs):
+        if fr and fr[0][2] != last_buf: seen, last_buf = set(), fr[0][2]
+        ts = [t for t, _r, _b in fr]
+        for t in (5, 6, 7, 9):
+            if ts.count(t) != 1: errs.append("frame %d: %d x type %d" % (k, ts.count(t), t))
+        vs = [r[1] for t, r, _b in fr if t in VEHT]
+        pu = [r[1] for t, r, _b in fr if t == 4]
+        if len(vs) != len(set(vs)) or any(v >= 110 for v in vs): errs.append("frame %d: vehicles %s" % (k, vs))
+        if len(pu) != len(set(pu)) or any(v >= 140 for v in pu): errs.append("frame %d: peds %s" % (k, pu))
+        for i, (t, r, _b) in enumerate(fr):
+            if t == 3: seen.add(r[1])
+            if t == 19 and (i == 0 or fr[i - 1][0] != 3): errs.append("frame %d: CLOTHES without its header" % k)
+            if t == 4 and r[1] not in seen: errs.append("frame %d: PED_UPDATE %d before its header" % (k, r[1]))
+    return errs[:3]
+def frames_total():
+    sl = status_line()
+    return int(sl.split("FRAME ")[1].split(" / ")[1].split()[0]) if sl else None
+for _ in range(10): frame()
+open_from_menu(0, "replay.rep")
+check(rd8(MODE) == 1 and frames_total() == NFR, "sub: fresh project, %s frames" % frames_total())
+frame([0x22]); frame()                                     # (PgDn: harmless)
+frame([0x24]); frame()
+for _ in range(2): frame([0x10, 0x27]); frame([0x10])       # frame 60
+frame([ord('K')]); frame()                                 # camera key at main frame 60
+check("KEYFRAMES 1" in hudline("KEYFRAMES") and "FRAME 61" in hudline("KEYFRAMES"), "sub: camera key at frame 61")
+for _ in range(3): frame([0x28]); frame()                  # Down x3: no SUB 1 track yet -> CAMERA again
+check("KEYFRAMES" in hudline("KEYFRAMES") and "SUB 1" not in state["text"], "no SUB 1 track before a sub is added: %s" % hudline("START"))
+frame([ord('N')]); frame()
+names = list_names()
+check(any(t.startswith("ADD SUB 1 - SELECT") for t in state["text"]) and names and all(n.endswith(".rep") for n in names),
+      "K opens the sub picker with .rep files only: %s" % names)
+check(rd8(MODE) == 1, "editor playback stays while picking")
+frame([0x08]); frame()
+check(not any(t.startswith("ADD SUB 1") for t in state["text"]) and rd8(MODE) == 1 and status_line()
+      and "SUB 1" not in state["text"], "Backspace cancels the picker, still no SUB 1 track")
+frame([ord('N')]); frame()
+names = list_names()
+for _ in range(names.index("old.rep")): frame([0x28]); frame()
+frame([0x0D]); frame()
+check(toast_with("SUB 1 ADDED - old.rep"), "Enter adds old.rep as SUB 1: %s" % toast_with("SUB"))
+check("SUB 1: old.rep" in hudline("START") and "START +0 FRAMES" in hudline("START") and "SUB 1" in state["text"],
+      "the SUB 1 track appears and is selected: %s" % hudline("START"))
+frame([ord('N')]); frame()
+check(any(t.startswith("ADD SUB 2 - SELECT") for t in state["text"]), "N again: picker for SUB 2")
+frame([0x08]); frame()
+check("SUB 2" not in state["text"] and "SUB 1" in state["text"], "Backspace: still only SUB 1")
+check(frames_total() == NFR and rd8(MODE) == 1, "same length at offset 0 (%s frames)" % frames_total())
+frs = slot_frames()
+check(not merged_ok(frs), "merged frames follow the playback rules %s" % merged_ok(frs))
+peds = set(r[1] for fr in frs for t, r, _b in fr if t == 4)
+hdr_types = set((r[1], r[4]) for fr in frs for t, r, _b in fr if t == 3)
+check(len(peds) >= 2 and 0 in peds, "two players in the merged frames (ped slots %s, headers %s)" % (sorted(peds), sorted(hdr_types)))
+nveh_main = len(set(r[1] for f in pframes(rep_bufs) for t, _b, _o, r in f if t in VEHT))
+nveh = len(set(r[1] for fr in frs for t, r, _b in fr if t in VEHT))
+check(nveh >= min(2 * nveh_main, nveh_main + 1), "sub vehicles merged with new slots (%d main, %d merged)" % (nveh_main, nveh))
+vmap = [struct.unpack("<i", bytes(uc.mem_read(0x97F680 + 4 * i, 4)))[0] for i in range(110)]
+pmap = [struct.unpack("<i", bytes(uc.mem_read(0x97F838 + 4 * i, 4)))[0] for i in range(140)]
+used_v = set(r[1] for fr in frs for t, r, _b in fr if t in VEHT)
+check(all(vmap[i] >= 0 for i in used_v) and all(pmap[i] >= 0 for i in peds) and len(set(vmap[i] for i in used_v)) == len(used_v),
+      "pool maps rebuilt for every project index (vehicles %s, peds %s)" % (sorted(used_v), sorted(peds)))
+# move the sub 1 s later: the project gets longer at the end, keys stay on the main
+frame([0x10, 0xDD]); frame([0x10])
+n_late = frames_total()
+check(toast_with("SUB 1 START +") and n_late > NFR + 20, "Shift+] -> sub +1 s, project longer (%s frames)" % n_late)
+frame([0x26]); frame(); frame([0x26]); frame(); frame([0x26]); frame()   # back to CAMERA
+check("FRAME 61" in hudline("KEYFRAMES") or "KEYFRAMES 1" in hudline("KEYFRAMES"), "key unchanged with a later sub")
+for _ in range(3): frame([0x28]); frame()
+frame([0x10, 0xDB]); frame([0x10]); frame([0x10, 0xDB]); frame([0x10])
+n_early = frames_total()
+check(toast_with("SUB 1 START -") and n_early > NFR + 20, "Shift+[ x2 -> sub -1 s, project starts earlier (%s frames)" % n_early)
+frs = slot_frames()
+check(not merged_ok(frs), "merged frames with a pre-main part follow the rules %s" % merged_ok(frs))
+# SA keeps entities missing from a frame: after the sub's end its slots get DELETED packets
+main_peds = set(r[1] for f in pframes(rep_bufs) for t, _b, _o, r in f if t == 4)
+sub_peds = set(r[1] for fr in frs for t, r, _b in fr if t == 4) - main_peds
+frame([0x23]); frame()
+frs_end = slot_frames()
+dels = set(struct.unpack_from("<h", r, 2)[0] for fr in frs_end for t, r, _b in fr if t == 14)
+alive_end = set(r[1] for t, r, _b in frs_end[-1] if t == 4)
+check(sub_peds and sub_peds <= dels and not (sub_peds & alive_end),
+      "after the sub ends its peds %s are deleted (DELETED_PED %s)" % (sorted(sub_peds), sorted(dels)))
+frame([0x24]); frame()
+for _ in range(3): frame([0x26]); frame()
+frame([0x21]); frame()                                     # PgUp: select / go to the key
+sel = hudline("KEYFRAMES")
+kfr = int(sel.split("FRAME ")[1].split()[0]) if "FRAME " in sel else -1
+check(kfr > 61 + 20, "the camera key moved with the main start (now frame %d)" % kfr)
+# ---- camera target: the SUB 1 player (old.rep = the same recording, 1 s earlier here)
+MF = list(pframes(rep_bufs))
+MT, _tl = [], 0
+for fr in MF:
+    for ty, _b, _o, raw in fr:
+        if ty == 9: _tl = struct.unpack_from("<I", raw, 4)[0]
+    MT.append(_tl)
+MP = [struct.unpack_from("<3f", [raw for ty, _b, _o, raw in fr if ty == 5][0], 0x4C) for fr in MF]
+def pos_at(T):                                             # main player at main time T (interpolated)
+    if T <= MT[0]: return MP[0]
+    for i in range(len(MT) - 1):
+        if MT[i] <= T < MT[i + 1] or (T >= MT[i] and MT[i + 1] <= MT[i]):
+            if MT[i + 1] <= MT[i]: continue
+            u = (T - MT[i]) / (MT[i + 1] - MT[i])
+            return [MP[i][k] + (MP[i + 1][k] - MP[i][k]) * u for k in range(3)]
+    return MP[-1]
+pre = kfr - 61                                             # project frame of the main start
+def main_at(f): return MP[f - pre]
+def sub_at(f): return pos_at(MT[f - pre] + 1000)           # SUB 1 starts 1 s before the main
+def aim_err(P):
+    fw, pc = camfwd(), campos()
+    d = [P[0] - pc[0], P[1] - pc[1], P[2] + 0.6 - pc[2]]
+    n = math.sqrt(sum(x * x for x in d)); d = [x / n for x in d]
+    return 1 - sum(a * b for a, b in zip(fw, d))
+frame([0x10, ord('T')]); frame([0x10])
+check(toast_with("KEYFRAME 1: TARGET SUB 1 (USED BY LOOK / FOLLOW)"), "Shift+T on a FREE key: target SUB 1: %s" % toast_with("KEYFRAME"))
+check("(SUB 1)" in hudline("KEYFRAMES") and "1" in state["text"], "HUD and timeline show SUB 1: %s" % hudline("KEYFRAMES"))
+for _ in range(3): frame([ord('T')]); frame()
+check(toast_with("KEYFRAME 1: LOOK AT PLAYER (SUB 1)"), "T -> LOOK AT PLAYER (SUB 1): %s" % toast_with("KEYFRAME"))
+for _ in range(10): frame([0x27]); frame()
+f = shown()
+dsm = math.dist(sub_at(f), main_at(f))
+check(aim_err(sub_at(f)) < 1e-3, "LOOK aims at the SUB 1 player (err %.2g, %.1f m from the main player)" % (aim_err(sub_at(f)), dsm))
+frame([0x21]); frame(); frame([0x10, ord('T')]); frame([0x10])
+check(toast_with("KEYFRAME 1: TARGET MAIN PLAYER") and "(SUB" not in hudline("KEYFRAMES"), "Shift+T wraps to MAIN PLAYER (one sub)")
+for _ in range(10): frame([0x27]); frame()
+check(aim_err(main_at(f)) < 1e-3, "MAIN again: aims at the main player")
+frame([0x21]); frame(); frame([0x10, ord('T')]); frame([0x10])
+frame([ord('T')]); frame()
+check(toast_with("KEYFRAME 1: FOLLOW & LOOK AT PLAYER (SUB 1)"), "T -> FOLLOW & LOOK (SUB 1): %s" % toast_with("KEYFRAME"))
+for _ in range(10): frame([0x27]); frame()
+f1, pc1 = shown(), campos()
+for _ in range(5): frame([0x27]); frame()
+f2, pc2 = shown(), campos()
+o1 = [pc1[k] - sub_at(f1)[k] for k in range(3)]; o2 = [pc2[k] - sub_at(f2)[k] for k in range(3)]
+check(max(abs(o1[k] - o2[k]) for k in range(3)) < 2e-2 and aim_err(sub_at(f2)) < 1e-3,
+      "FOLLOW & LOOK (SUB 1): same offset to the SUB 1 player, aims at it %s %s" % (o1, o2))
+# second key at f2 (inherits FOLLOW & LOOK, SUB 1) -> MAIN: the camera there stays, the look turns over
+frame([ord('K')]); frame()
+check(toast_with("KEYFRAME 2 ADDED") and "(SUB 1)" in hudline("KEYFRAMES"), "new key inherits the target: %s" % hudline("KEYFRAMES"))
+frame([0x10, ord('T')]); frame([0x10])
+pc2b = campos()
+check(toast_with("KEYFRAME 2: TARGET MAIN PLAYER") and max(abs(pc2b[k] - pc2[k]) for k in range(3)) < 2e-2
+      and aim_err(main_at(f2)) < 1e-3, "key 2 -> MAIN: camera stays, aims at the main player")
+frame([0x21]); frame()
+for _ in range(7): frame([0x27]); frame()
+fm = shown(); u = (fm - (kfr - 1)) / (f2 - (kfr - 1))
+blend = [sub_at(fm)[k] + (main_at(fm)[k] - sub_at(fm)[k]) * u for k in range(3)]
+check(aim_err(blend) < 1e-3, "between the keys the look turns from SUB 1 to MAIN (u %.2f, err %.2g)" % (u, aim_err(blend)))
+frame([0x22]); frame(); frame([0x2E]); frame()             # PgDn: key 2, Del
+check("KEYFRAMES 1" in hudline("KEYFRAMES"), "key 2 deleted: %s" % hudline("KEYFRAMES"))
+frame([0x21]); frame()
+check("(SUB 1)" in hudline("KEYFRAMES") and ("FRAME %d" % kfr) in hudline("KEYFRAMES"), "key 1: FOLLOW & LOOK (SUB 1)")
+frame([0x24]); frame()
+check(shown() == 0 and "NO MAIN HERE" in (status_line() or "") or "CAM KEYFRAMES" in (status_line() or ""),
+      "before the main start: hint when no camera key applies: %s" % status_line())
+nsub_files = len([k for k in FS if k[1].endswith(".prj")])
+frame([0x77]); frame()
+SUBP = newest_prj()
+pj5 = bytes(FS[("docs", SUBP)])
+tail_name = pj5[-(4 + 260 + 4 + 4 + len(bytes(FS[("docs", "old.rep")]))):]
+nsub = struct.unpack_from("<I", tail_name, 0)[0]
+nm = tail_name[4:264].split(b"\0")[0]
+off, ssz = struct.unpack_from("<iI", tail_name, 264)
+check(nsub == 1 and nm == b"old.rep" and off == -1000 and ssz == len(FS[("docs", "old.rep")])
+      and tail_name[272:] == bytes(FS[("docs", "old.rep")]), "F8 saves v5 with SUB 1 (name, offset %d, the sub .rep)" % off)
+exit_ed()
+names = open_from_menu(0, SUBP)
+check(rd8(MODE) == 1 and frames_total() == n_early, "reopened project has the sub (%s frames)" % frames_total())
+for _ in range(3): frame([0x28]); frame()
+check("SUB 1: old.rep" in hudline("START") and "START -" in hudline("START") and "FRAMES" in hudline("START"), "sub restored: %s" % hudline("START"))
+for _ in range(3): frame([0x26]); frame()
+frame([0x21]); frame()
+sel = hudline("KEYFRAMES")
+check(("FRAME %d" % kfr) in sel, "camera key restored on the same main moment: %s" % sel)
+check("FOLLOW & LOOK AT PLAYER (SUB 1)" in sel, "the key's target SUB 1 is saved / loaded: %s" % sel)
+frs = slot_frames()
+check(not merged_ok(frs) and len(set(r[1] for fr in frs for t, r, _b in fr if t == 4)) >= 2, "reopened: merged frames, two players")
+# remove: Del twice on the SUB track
+for _ in range(3): frame([0x28]); frame()
+frame([0x2E]); frame()
+check(toast_with("DEL AGAIN") and frames_total() == n_early, "Del once only asks")
+frame([0x2E]); frame()
+check(toast_with("SUB 1 REMOVED") and frames_total() == NFR and "SUB 1" not in state["text"] and "KEYFRAMES" in hudline("KEYFRAMES"),
+      "Del again removes SUB 1 and its track (%s frames)" % frames_total())
+for _ in range(3): frame([0x26]); frame()
+frame([0x21]); frame()
+check("FRAME 61" in hudline("KEYFRAMES"), "key back on frame 61 without the sub: %s" % hudline("KEYFRAMES"))
+check("(SUB" not in hudline("KEYFRAMES"), "its sub removed: the key looks at the main player again")
+frs = slot_frames()
+check(not merged_ok(frs) and len(set(r[1] for fr in frs for t, r, _b in fr if t == 4)) == len(set(r[1] for f in pframes(rep_bufs) for t, _b, _o, r in f if t == 4)),
+      "without the sub only the main peds remain")
+exit_ed(); frame([0x75]); frame()                          # unsaved -> second F6
+# PLAY of the project with the sub
+open_from_menu(1, SUBP)
+nplay, pls = 0, set()
+while rd8(MODE) == 1 and nplay < 2000:
+    if nplay % 50 == 0:
+        for fr in slot_frames(): pls.update(r[1] for t, r, _b in fr if t == 4)
+    nplay += 1; frame()
+check(nplay >= n_early - 5 and len(pls) >= 2, "PLAY .prj with SUB 1: whole range played (%d frames), two players %s" % (nplay, sorted(pls)))
+for _ in range(10): frame()
 
+# ---------------- SUB 2 / SUB 3 -------------------------------------------------
 def pick_rep(name):
     names = list_names()
     for _ in range(names.index(name)): frame([0x28]); frame()
     frame([0x0D]); frame()
+def players(frs):
+    return sorted(set(r[1] for fr in frs for t, r, _b in fr if t == 4))
+for _ in range(10): frame()
+open_from_menu(0, "replay.rep")
+frame([ord('N')]); frame(); pick_rep("old.rep")
+check(toast_with("SUB 1 ADDED - old.rep"), "multi: SUB 1 added")
+frame([0x10, 0xDD]); frame([0x10])                         # SUB 1 +1 s
+frame([ord('N')]); frame()
+check(any(t.startswith("ADD SUB 2 - SELECT") for t in state["text"]), "multi: N -> picker for SUB 2")
+pick_rep("old.rep")
+check(toast_with("SUB 2 ADDED - old.rep") and "SUB 2" in state["text"] and "SUB 2: old.rep" in hudline("START"),
+      "multi: SUB 2 added, its track selected: %s" % hudline("START"))
+frame([0x10, 0xDB]); frame([0x10]); frame([0x10, 0xDB]); frame([0x10])   # SUB 2 -2 s
+check(toast_with("SUB 2 START -"), "multi: SUB 2 moved on its own track")
+n2 = frames_total()
+check(n2 >= NFR + 70, "multi: project covers SUB 2 (-2 s) and SUB 1 (+1 s): %s frames" % n2)
+frame([0x24]); frame()
+for _ in range(4): frame([0x10, 0x27]); frame([0x10])     # project start (= main -2 s) + 4 s: main +2 s, SUB 1 (+1 s) and SUB 2 all on
+frs = slot_frames()
+check(not merged_ok(frs) and len(players(frs)) >= 3, "multi: merged frames follow the rules, three players %s" % players(frs))
+frame([ord('N')]); frame(); pick_rep("old.rep")
+check(toast_with("SUB 3 ADDED") and frames_total() >= n2, "multi: SUB 3 added")
+for _ in range(20): frame([0x27]); frame()
+frs = slot_frames()
+check(not merged_ok(frs) and len(players(frs)) >= 4, "multi: four players %s" % players(frs))
+frame([0x77]); frame()
+MP = newest_prj()
+nb = bytes(FS[("docs", MP)])
+src_len = len(FS[("docs", "old.rep")])
+check(nb[-(3 * (268 + src_len) + 4):][:4] == struct.pack("<I", 3), "multi: F8 saves 3 subs in the project")
+exit_ed()
+open_from_menu(0, MP)
+check(rd8(MODE) == 1 and all(("SUB %d" % k) in state["text"] for k in (1, 2, 3)), "multi: reopened with SUB 1..3")
+for _ in range(4): frame([0x10, 0x27]); frame([0x10])       # 4 s: after the main start
+frame([ord('K')]); frame()
+for _ in range(3): frame([0x10, ord('T')]); frame([0x10])
+check(toast_with("KEYFRAME 1: TARGET SUB 3"), "multi: Shift+T x3 -> SUB 3: %s" % toast_with("KEYFRAME"))
+for _ in range(10): frame([0x27]); frame()
+frame([ord('K')]); frame()
+for _ in range(3): frame([0x10, ord('T')]); frame([0x10])   # inherits SUB 3 -> MAIN -> SUB 1 -> SUB 2
+check(toast_with("KEYFRAME 2: TARGET SUB 2"), "multi: key 2 -> SUB 2: %s" % toast_with("KEYFRAME"))
+for _ in range(4): frame([0x28]); frame()                  # SUB 2 (tracks: CAM WEATHER TIME SUB1 SUB2)
+check("SUB 2: old.rep" in hudline("START") and "START -" in hudline("START") and "FRAMES" in hudline("START"), "multi: SUB 2 offset restored: %s" % hudline("START"))
+frame([0x2E]); frame(); frame([0x2E]); frame()
+check(toast_with("SUB 2 REMOVED") and "SUB 3" not in state["text"] and "SUB 2" in state["text"], "multi: Del twice removes SUB 2, SUB 3 becomes SUB 2")
+check("START +0 FRAMES" in hudline("START"), "multi: the old SUB 3 (offset 0) is now SUB 2: %s" % hudline("START"))
+frs = slot_frames()
+check(not merged_ok(frs), "multi: frames still valid after the removal")
+for _ in range(4): frame([0x26]); frame()
+frame([0x24]); frame(); frame([0x22]); frame()
+check("SELECTED 1" in hudline("KEYFRAMES") and "(SUB 2)" in hudline("KEYFRAMES"), "multi: the SUB 3 key now looks at SUB 2: %s" % hudline("KEYFRAMES"))
+frame([0x22]); frame()
+check("SELECTED 2" in hudline("KEYFRAMES") and "(SUB" not in hudline("KEYFRAMES"), "multi: the removed SUB 2's key -> main player: %s" % hudline("KEYFRAMES"))
+exit_ed(); frame([0x75]); frame()
+for _ in range(10): frame()
+
+# (SUB looks tests: P5 of the SA port)
+
 # ---------------- DELETE PROJECT -----------------------------------------------
 for _ in range(10): frame()
 frame([0x75]); frame()
@@ -1126,11 +1443,9 @@ for _ in range(10): frame()
 # ---------------- game exit with the editor open ---------------------------------
 for _ in range(10): frame()
 open_from_menu(0, "replay.rep")
-frame([ord('N')]); frame()
-check(toast_with("SUB REPLAYS ARE NOT IN THE SAN ANDREAS VERSION YET"), "N: sub replays not in this phase of the SA port")
-frame([0x20])
-for _ in range(5): frame()
-check(rd8(MODE) == 1, "exit test: editor open, playback running")
+frame([ord('N')]); frame(); pick_rep("old.rep")
+for _ in range(5): frame([0x27]); frame()
+check(rd8(MODE) == 1 and toast_with("SUB 1 ADDED"), "exit test: editor open with SUB 1, playback running")
 op = rd8(0x748E6B)
 tgt = (0x748E6B + 5 + struct.unpack("<i", bytes(uc.mem_read(0x748E6C, 4)))[0]) & 0xFFFFFFFF
 check(op == 0xE8 and tgt >= 0x10000000, "the call to CGame::ShutDown (0x748E6B) goes to the DLL: %08X" % tgt)

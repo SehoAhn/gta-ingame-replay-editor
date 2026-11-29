@@ -337,6 +337,8 @@ static u32 hook_call(u32 site, void *fn, const char *name)
    17 PLANE, 18 TRAIN, 19 CLOTHES (right after the player's PED_HEADER) */
 #define PKT_MAX 19
 static const u8 PKT_SIZE[PKT_MAX + 1] = { 4, 52, 56, 8, 52, 88, 4, 8, 4, 8, 28, 20, 16, 4, 4, 56, 56, 60, 76, 120 };
+/* packets of one vehicle (pool index at +1): VEHICLE, BIKE, BMX, HELI, PLANE, TRAIN */
+static int is_veh(int t) { return t == 1 || t == 2 || (t >= 15 && t <= 18); }
 static u8 fr_slot[MAXF];                   /* chunk of the frame's first packet */
 static u32 fr_off[MAXF];
 static u32 fr_time[MAXF];
@@ -380,7 +382,7 @@ static u32 mt[MAXF];                       /* main frame times (TIMER) */
 static int pm[MAXF], pmc[MAXF];
 static int g_pre;                          /* project frame of the main start */
 #define MAXSUB 9
-#define SUBS_ON 0                          /* SA port: sub replays come with P4 */
+#define SUBS_ON 1
 typedef struct {
     char name[260];
     int off;                               /* start in ms, relative to the main start */
@@ -1266,7 +1268,8 @@ static int build_remap(void)
         n = frame_packets(f, g_pk, MAXPK);
         for (i = 0; i < n; i++) {
             u8 t = g_pk[i][0];
-            if (t == 1 || t == 2) mv[g_pk[i][1]] = 1; else if (t == 3 || t == 4) mp[g_pk[i][1]] = 1;
+            if (is_veh(t)) mv[g_pk[i][1]] = 1; else if (t == 3 || t == 4) mp[g_pk[i][1]] = 1;
+            if (t == 4 && g_pk[i][3]) mv[g_pk[i][3] - 1] = 1;
         }
     }
     for (q = 0; q < g_nsub; q++) {
@@ -1276,7 +1279,8 @@ static int build_remap(void)
             n = sub_packets(q, f, g_spk, MAXPK);
             for (i = 0; i < n; i++) {
                 u8 t = g_spk[i][0];
-                if (t == 1 || t == 2) sv[g_spk[i][1]] = 1; else if (t == 3 || t == 4) sp[g_spk[i][1]] = 1;
+                if (is_veh(t)) sv[g_spk[i][1]] = 1; else if (t == 3 || t == 4) sp[g_spk[i][1]] = 1;
+                if (t == 4 && g_spk[i][3]) sv[g_spk[i][3] - 1] = 1;
             }
         }
         memset(S->pmap, 0xFF, 256); memset(S->vmap, 0xFF, 256);
@@ -1323,6 +1327,7 @@ static u8 sub_scr[0x40000];                /* remapped sub packets of one frame 
 static u8 *g_sall[MAXPK];                  /* kept sub packets of one frame */
 static u8 *mv_pk[1024], *mp_pk[1024];
 static u8 pres_prev[256];                  /* peds of the previous encoded frame */
+static int g_enc_first;                    /* the next encode_merged starts a window (fill_window) */
 
 static int clone_id(Sub *S, int mi)
 {
@@ -1331,28 +1336,26 @@ static int clone_id(Sub *S, int mi)
     return -1;
 }
 
+/* sub packet -> project pool indices. Vehicles: index +1, model +0x1A,
+   colours +0x2D/+0x2E; PED_HEADER: index +1, model +2, ped type +4;
+   PED_UPDATE: index +1, vehicle index + 1 at +3; DELETED_VEH / _PED: s16 +2 */
 static void remap_sub(int k, u8 *q)
 {
     Sub *S = &subs[k];
     u8 t = q[0];
-    if (t == 1 || t == 2 || t == 3) {             /* model with a Looks\SUBn .dff -> its copy */
+    if (is_veh(t) || t == 3) {                     /* model with a Looks\SUBn .dff -> its copy */
         int off = t == 3 ? 2 : 0x1A, c = clone_id(S, *(short *)(q + off));
-        if (c >= 0) {
-            *(short *)(q + off) = (short)c;
-            if (t == 3 && q[4] == 0) q[4] = 4;     /* CPlayerPed always uses model 0: civilian ped instead */
-        }
+        if (c >= 0) *(short *)(q + off) = (short)c;
     }
-    if (t == 11 && S->part_on && orig_addpart) {  /* own particle.cfg: type | 0x80, sub number in the size's low bits */
-        q[1] |= 0x80;
-        *(u32 *)(q + 0x10) = (*(u32 *)(q + 0x10) & ~0xFu) | (u32)(k + 1);
+    if (is_veh(t)) {                               /* colours of its carcols.dat */
+        int j;
+        for (j = 0x2D; j < 0x2F; j++) if (q[j] < S->pal_n) q[j] = (u8)(q[j] + S->pal_base);
+        q[1] = S->vmap[q[1]];
     }
-    if (t == 1 || t == 2) {                        /* colours of its carcols.dat */
-        int c0 = t == 1 ? 0x2D : 0x28, j;
-        for (j = c0; j < c0 + 2; j++) if (q[j] < S->pal_n) q[j] = (u8)(q[j] + S->pal_base);
-    }
-    if (t == 1 || t == 2) q[1] = S->vmap[q[1]];
     else if (t == 3) q[1] = S->pmap[q[1]];
     else if (t == 4) { q[1] = S->pmap[q[1]]; if (q[3]) q[3] = (u8)(S->vmap[q[3] - 1] + 1); }
+    else if (t == 13) { short i = *(short *)(q + 2); if (i >= 0 && i < 256) *(short *)(q + 2) = (short)S->vmap[i]; }
+    else if (t == 14) { short i = *(short *)(q + 2); if (i >= 0 && i < 256) *(short *)(q + 2) = (short)S->pmap[i]; }
 }
 
 static void sub_headers_upto(int k, int j)
@@ -1406,7 +1409,7 @@ static int encode_merged(int p, u8 *dst, int cap)
         for (i = 0; i < n && ns < MAXPK; i++) {
             u8 t = g_spk[i][0];
             int sz = PKT_SIZE[t];
-            if ((t != 1 && t != 2 && t != 4 && t != 11) || (t == 11 && p > 0 && ps[k][p - 1] == si)) continue;
+            if ((!is_veh(t) && t != 4 && t != 11 && t != 13 && t != 14) || (t == 11 && p > 0 && ps[k][p - 1] == si)) continue;
             if (used + sz > (int)sizeof(sub_scr)) return -2;
             memcpy(sub_scr + used, g_spk[i], sz);
             remap_sub(k, sub_scr + used);
@@ -1422,8 +1425,23 @@ static int encode_merged(int p, u8 *dst, int cap)
     for (i = 0; i < nm; i++) if (g_pk[i][0] >= 5 && g_pk[i][0] <= 7) PUT(g_pk[i]);
     tp[0] = 9; tp[1] = tp[2] = tp[3] = 0; *(u32 *)(tp + 4) = fr_time[p];
     PUT(tp);
-    if (mi >= 0) for (i = 0; i < nm && nv < 1024; i++) if (g_pk[i][0] == 1 || g_pk[i][0] == 2) mv_pk[nv++] = g_pk[i];
-    for (i = 0; i < ns && nv < 1024; i++) if (g_sall[i][0] == 1 || g_sall[i][0] == 2) mv_pk[nv++] = g_sall[i];
+    /* SA does not delete entities missing from a frame: a sub outside its range
+       (just left it, or a new window after a seek) gets DELETED packets for its
+       slots (the game skips free ones) */
+    for (k = 0; k < g_nsub; k++) {
+        Sub *S = &subs[k];
+        int j;
+        u8 dp[4];
+        if (ps[k][p] >= 0 || (!g_enc_first && !(p > 0 && ps[k][p - 1] >= 0))) continue;
+        dp[1] = 0;
+        for (j = 0; j < S->nvslot; j++) { dp[0] = 13; *(short *)(dp + 2) = S->vslot[j]; PUT(dp); }
+        for (j = 0; j < S->npslot; j++) { dp[0] = 14; *(short *)(dp + 2) = S->pslot[j]; PUT(dp); pres_prev[S->pslot[j]] = 0; }
+    }
+    g_enc_first = 0;
+    if (mi >= 0) for (i = 0; i < nm; i++) if (g_pk[i][0] == 13 || g_pk[i][0] == 14) PUT(g_pk[i]);
+    for (i = 0; i < ns; i++) if (g_sall[i][0] == 13 || g_sall[i][0] == 14) PUT(g_sall[i]);
+    if (mi >= 0) for (i = 0; i < nm && nv < 1024; i++) if (is_veh(g_pk[i][0])) mv_pk[nv++] = g_pk[i];
+    for (i = 0; i < ns && nv < 1024; i++) if (is_veh(g_sall[i][0])) mv_pk[nv++] = g_sall[i];
     sort_by_index(mv_pk, nv);
     for (i = 0; i < nv; i++) PUT(mv_pk[i]);
     if (mi >= 0) for (i = 0; i < nm && np < 1024; i++) if (g_pk[i][0] == 4) mp_pk[np++] = g_pk[i];
@@ -1523,6 +1541,7 @@ static int fill_window(int start)
     if (g_nsub) {                                 /* peds announced before the window */
         int last_sub[MAXSUB], k;
         memset(pres_prev, 0, sizeof(pres_prev));
+        g_enc_first = 1;
         for (k = 0; k < g_nsub; k++) { subs[k].scanned = -1; last_sub[k] = -1; }
         for (f = 0; f < start; f++) {
             if (pm[f] >= 0) {
@@ -1574,12 +1593,61 @@ static void window_goto(int f)
     g_cnt = 0;
 }
 
+/* recorded pool index -> game pool slot (CReplay 0x97F680 vehicles,
+   0x97F838 peds): TriggerPlayback builds them (0x45EFA0 / 0x45EF20) from the
+   indices it finds in the 8 slots - with a window that is only its first part
+   (and a sub added later is not in them at all). So after the trigger and
+   whenever the project changes, every index the project uses (main +
+   remapped subs) that has no slot gets a free one no other index has; the
+   slots of entities that already exist are kept. */
+#define A_VEH_MAP   0x97F680
+#define A_PED_MAP   0x97F838
+#define A_PEDPOOL_P 0xB74490               /* CPool *: [0] objects, [1] flags, [2] size */
+#define A_VEHPOOL_P 0xB74494
+static void map_pool(u32 pool_p, int stride, int n, int *map, const u8 *used)
+{
+    static u8 taken[256];
+    u32 *pool = *(u32 **)pool_p;
+    int r, j = 0;
+    if (!pool) return;
+    memset(taken, 0, sizeof(taken));
+    for (r = 0; r < n; r++) if (map[r] >= 0 && map[r] < 256) taken[map[r]] = 1;
+    for (r = 0; r < n; r++) {
+        if (!used[r] || map[r] >= 0) continue;
+        for (; j < n && j < (int)pool[2]; j++)
+            if (!taken[j] && ((((u8 *)pool[1])[j] & 0x80) || pool[0] + (u32)j * stride == 0)) break;   /* free */
+        if (j >= n || j >= (int)pool[2]) return;
+        map[r] = j; taken[j] = 1; j++;
+    }
+}
+static void build_pool_maps(void)
+{
+    static u8 uv[256], up[256];
+    int f, i, n, k;
+    memset(uv, 0, sizeof(uv)); memset(up, 0, sizeof(up));
+    for (f = 0; f < mnf; f++) {
+        n = frame_packets(f, g_pk, MAXPK);
+        for (i = 0; i < n; i++) {
+            u8 t = g_pk[i][0];
+            if (is_veh(t)) uv[g_pk[i][1]] = 1; else if (t == 3 || t == 4) up[g_pk[i][1]] = 1;
+            if (t == 4 && g_pk[i][3]) uv[g_pk[i][3] - 1] = 1;
+        }
+    }
+    for (k = 0; k < g_nsub; k++) {
+        for (i = 0; i < subs[k].nvslot; i++) uv[subs[k].vslot[i]] = 1;
+        for (i = 0; i < subs[k].npslot; i++) up[subs[k].pslot[i]] = 1;
+    }
+    map_pool(A_VEHPOOL_P, 0xA18, VEH_POOL, (int *)A_VEH_MAP, uv);
+    map_pool(A_PEDPOOL_P, 0x7C4, PED_POOL, (int *)A_PED_MAP, up);
+}
+
 /* window mode: start the playback like PlayReplayFromHD does after loading */
 static int start_window(void)
 {
     float z = 0.0f;
     if (!fill_window(0)) return 0;
     ((TrigFn)F_TRIGGER)(0, z, z, z, 0);
+    if (G8(A_MODE) == 1) build_pool_maps();
     G8(A_PLAYING_HD) = 1;
     G8(A_LOOK_ALLOWED) = 1;
     ((vfn)F_STREAM_ALL)();
@@ -2998,6 +3066,7 @@ static void rebuild_project(void)
     keys_to_times();
     if (!build_project()) { g_nsub = 0; looks_unload(); build_project(); message("SUB REPLAYS TOO LONG - REMOVED", 0); }
     times_to_keys();
+    if (G8(A_MODE) == 1) build_pool_maps();       /* slots for the indices of a new sub */
     ed.limit = nfr - 1;
     ed.paused = 1;
     ed.dirty = 1;
@@ -4262,9 +4331,10 @@ static long __stdcall crash_filter(void *ep)
    swallow or crash inside ntdll before the unhandled filter runs) */
 static long __stdcall crash_veh(void *ep)
 {
-    static int n;
+    static int n, busy;
     u32 *rec = *(u32 **)ep;
-    if (rec[0] == 0xC0000005 && n < 3) { n++; logs("first-chance access violation:"); crash_log(ep); }
+    if (busy) return 0;                            /* IsBadReadPtr's own probes while logging */
+    if (rec[0] == 0xC0000005 && n < 3) { n++; busy = 1; logs("first-chance access violation:"); crash_log(ep); busy = 0; }
     return 0;                                      /* EXCEPTION_CONTINUE_SEARCH */
 }
 
@@ -4292,6 +4362,20 @@ static void __fastcall hk_menuproc(void *mm, void *edx)
     else if (g_esc_hold && !(pGetAsyncKeyState(0x1B) & 0x8000)) g_esc_hold = 0;
     if (g_esc_hold) *(short *)A_NEWKEY_ESC = 0;
     if (orig_menuproc) ((void (__fastcall *)(void *, void *))orig_menuproc)(mm, edx);
+}
+
+/* A sub player's PED_HEADER (ped type 0) makes the playback create a second
+   CPlayerPed: DealWithNewPedPacket 0x45CEA0 (packet, bool, clothes) then copies
+   the clothes from its third argument - which the playback (call at 0x45FC60)
+   always passes as 0 (crash at 0x45C7D4). The main player is never created
+   there (it exists). The CLOTHES packet right after the header is passed. */
+#define SITE_NEWPED 0x45FC60
+static u32 orig_newped;
+static int __cdecl hk_newped(u8 *pkt, int b, u8 *clothes)
+{
+    if (!clothes && pkt && pkt[4] == 0 && pkt[8] == 19) clothes = pkt + 8;
+    if (!clothes && pkt && pkt[4] == 0) { logs("player PED_HEADER without CLOTHES: skipped"); return 0; }
+    return ((int (__cdecl *)(u8 *, int, u8 *))orig_newped)(pkt, b, clothes);
 }
 
 static u32 orig_rwterm;
@@ -4413,6 +4497,7 @@ __declspec(dllexport) int __cdecl RE_Init(void)
        particle.cfg do not exist in SA (decision 3) */
     orig_rwterm = hook_call(SITE_RWTERM, (void *)hk_rwterm, "game exit (before RenderWare closes)");
     orig_menuproc = hook_call(SITE_MENUPROC, (void *)hk_menuproc, "pause menu (Esc while typing)");
+    orig_newped = hook_call(SITE_NEWPED, (void *)hk_newped, "replay PED_HEADER (clothes of a sub player)");
     if (!orig_update || !orig_playback || !orig_lookaround || !orig_display || !orig_stdcam) { logs("init incomplete"); return -3; }
     g_installed = 1;
     return 1;

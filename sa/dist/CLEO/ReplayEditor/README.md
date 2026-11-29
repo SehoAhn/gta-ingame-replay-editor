@@ -15,7 +15,7 @@ Made by BigSmoke from [gtastunting.net](https://gtastunting.net).
 
 Requirements: GTA San Andreas **1.0 US** executable, CLEO 4 (with `IniFiles.cleo`).
 
-> San Andreas port in progress: sub replays (SUB 1 … SUB 9) and SUB looks are not available yet.
+> San Andreas port in progress: SUB looks (`Looks\SUBn` folders) are not available yet.
 The mod writes a log to `CLEO\ReplayEditor\ReplayEditor.log`.
 
 ## Workflow
