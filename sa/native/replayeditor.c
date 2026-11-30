@@ -4150,6 +4150,7 @@ static void text(float x, float y, float scale, u8 r, u8 g, u8 b, const char *s)
         }
         w[i] = c == '~' ? '-' : c;
     }
+    while (i > 0 && w[i - 1] == ' ') i--;         /* CFont shows nothing of a line ending in a space */
     w[i] = 0;
     if (w[0] == '*') w[0] = ' ';
     scale *= K;
@@ -4170,7 +4171,7 @@ static void text(float x, float y, float scale, u8 r, u8 g, u8 b, const char *s)
         char pre[200];
         int j;
         float px;
-        for (j = 0; j < at[i]; j++) pre[j] = w[j];
+        for (j = 0; j < at[i]; j++) pre[j] = w[j] ? w[j] : ' ';   /* past the cut end: spaces */
         pre[j] = 0;
         px = j ? Font_StringWidth(pre, 1, 0) : 0.0f;
         glyph(s[at[i]], x + px, y, sx, sy * 0.4f, r, g, b);

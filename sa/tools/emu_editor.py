@@ -432,6 +432,7 @@ def on_code(u, addr, size, _):
         state.setdefault("rects", []).append((rc, col))
     elif name == "PrintString":
         t = read_cstr(arg(2)); state["raw"].append(t)
+        if t.endswith(" "): state["trail"] = t
         state.setdefault("prints", []).append((struct.unpack("<f", struct.pack("<I", arg(0)))[0], t, len(state.get("rects", [])), state.get("fsx", 1.0)))
         state["text"].append(re.sub(r"\bF(1[0-2]|[4-9])\b", lambda m: KEYBACK.get(m.group(0), m.group(0)), t) if KEYBACK else t)
     u.reg_write(UC_X86_REG_EAX, ret)
@@ -808,6 +809,9 @@ check("KEYFRAMES 2" in hudline("KEYFRAMES"), "second keyframe at 60")
 frame([0x09]); frame([0x24]); frame()
 check("CAM KEYFRAMES" in (status_line() or "") and max(abs(a - b) for a, b in zip(campos(), kp0)) < 1e-3,
       "frame 0 shows keyframe 1 pose (%s)" % campos())
+hl = hudline("KEYFRAMES") or ""
+check(hl.endswith("ON KEYFRAME") and [sum(c == bytes((210, 210, 210, 255)) for _, c in g[2]) for g in glyph_boxes("START")] == [6],
+      "on a keyframe, free camera off: the line ends without a space (CFont shows nothing then), brackets drawn: %r" % hl[-20:])
 for _ in range(2): frame([0x10, 0x27]); frame([0x10])
 check(max(abs(a - b) for a, b in zip(campos(), kp1)) < 1e-3, "frame 60 shows keyframe 2 pose")
 frame([0x24]); frame()
@@ -1875,6 +1879,7 @@ check(op == 0xE8 and tgt >= 0x10000000, "the call to CGame::ShutDown (0x748E6B) 
 ret_call(tgt)
 lg = bytes(FS.get(("root", "CLEO\ReplayEditor\ReplayEditor.log"), b"")).decode("latin-1")
 check(rd8(MODE) == 0 and "game exit with the editor open" in lg, "game exit: playback finished before the shutdown")
+check("trail" not in state, "no printed line ends with a space: %r" % state.get("trail"))
 print("playback calls:", state["plays"])
 print("RESULT:", "PASS" if not fails else "FAIL %d" % len(fails))
 sys.exit(1 if fails else 0)
