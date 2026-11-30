@@ -1538,10 +1538,26 @@ static void window_goto(int f)
 {
     if (f < 0) f = 0;
     if (f >= nfr) f = nfr - 1;
+    int refilled = 0, was_at = cur_index() == f;     /* playing on: the entities exist already */
     if (f < w0 || (f >= w1 - 1 && w1 < nfr)) {
         fill_window(f > 30 ? f - 30 : 0);         /* keep a few frames behind for stepping back */
         if (f >= w1 - 1 && w1 < nfr) fill_window(f);
         if (G8(A_MODE) == 1) ((vfn)F_STREAM_ALL)();
+        refilled = 1;
+    }
+    /* the first frame of every slot carries the PED_HEADERs: jumping into the
+       middle of a slot skips them - the players were missing until the next
+       slot. Like the direct seek: play from the slot's first frame to f - 1. */
+    if (!was_at && (refilled || cur_index() != f)) {
+        int g = f, i;
+        while (g > w0 && lw_slot[g - 1] == lw_slot[f]) g--;
+        if (g < f) {
+            G8(A_PB_SLOT) = lw_slot[g];
+            G32(A_PB_OFF) = lw_off[g];
+            GPTR(A_PB_BASE) = game_slot(lw_slot[g]);
+            G32(A_INTERP_CNT) = 0;
+            for (i = g; i < f && G8(A_MODE) == 1; i++) call_playback();
+        }
     }
     G8(A_PB_SLOT) = lw_slot[f];
     G32(A_PB_OFF) = lw_off[f];
@@ -3148,7 +3164,7 @@ static struct {
 static short vis[MAXFILES];            /* the listed files (FIND filter): menu.sel / top index vis[] */
 static int nvis;
 #define MENU_ITEMS 3
-#define RE_VERSION "v1.03"                 /* shown at the right end of the F6 panel header */
+#define RE_VERSION "v1.04"                 /* shown at the right end of the F6 panel header */
 
 static void scan(const char *pattern, const char *ext, int prj)
 {

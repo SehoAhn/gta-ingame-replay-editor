@@ -1176,6 +1176,29 @@ check(("FRAME %d" % kfr) in sel, "camera key restored on the same main moment: %
 check("FOLLOW & LOOK AT PLAYER (SUB 1)" in sel, "the key's target SUB 1 is saved / loaded: %s" % sel)
 frs = slot_frames()
 check(not merged_ok(frs) and len(set(r[1] for fr in frs for t, r in fr if t == 4)) >= 2, "reopened: merged frames, two players")
+# a start mark inside the project: opening it plays from the first frame of the mark's slot
+# (PED_HEADERs there), not jumping into the middle of the slot (players missing)
+def slot_of_frames():
+    st = [rd8(BUFSTATUS + i) for i in range(8)]
+    order = [i for i in range(8) if st[i] == 1] + [i for i in range(8) if st[i] == 2]
+    return [i for i in order for _ in _frames([bytes(uc.mem_read(BUFFERS + i * 100000, 100000))])]
+for _ in range(3): frame([0x26]); frame()
+frame([0x24]); frame()
+for _ in range(5): frame([0x10, 0x27]); frame([0x10])
+f_in = shown()
+frame([ord('I')]); frame(); frame([0x76]); frame()
+exit_ed()
+state["timers"] = []
+open_from_menu(0, SUBP)
+frs_in = slot_frames()
+win_times = [struct.unpack_from("<I", r, 4)[0] for fr in frs_in for t, r in fr if t == 9]
+played = [t for t in state["timers"] if t in win_times]
+fr_slot_of = slot_of_frames()
+k0 = win_times.index(played[0]) if played else -1
+check(shown() == f_in and played and len(fr_slot_of) == len(win_times) and win_times[k0:k0 + len(played)] == played
+      and (k0 == 0 or fr_slot_of[k0 - 1] != fr_slot_of[k0]),
+      "opened at the start mark %d: played from the first frame of its slot (%d frames, headers there)" % (f_in, len(played)))
+frame([0x10, ord('I')]); frame([0x10]); frame([0x76]); frame()        # start mark cleared again, saved
 # remove: Del twice on the SUB track
 for _ in range(3): frame([0x28]); frame()
 frame([0x2E]); frame()
@@ -1301,11 +1324,11 @@ for _ in range(10): frame()
 for _ in range(10): frame()
 frame([0x75]); frame()
 check("DELETE PROJECT" in state["text"], "F6 menu has a third item DELETE PROJECT")
-check("v1.03" in state["text"], "F6 panel header shows v1.03")
+check("v1.04" in state["text"], "F6 panel header shows v1.04")
 frame([0x26]); frame()                                    # Up wraps to the third item
 frame([0x0D]); frame()
 names = list_names()
-check("v1.03" in state["text"], "file list header shows v1.03")
+check("v1.04" in state["text"], "file list header shows v1.04")
 check(any(t.startswith("DELETE PROJECT - SELECT") for t in state["text"]) and names and all(n.endswith(".prj") for n in names),
       "DELETE PROJECT lists only .prj files: %s" % names)
 idx = names.index("old.edit.prj")

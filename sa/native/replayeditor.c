@@ -1699,6 +1699,27 @@ static int encode_merged(int p, u8 *dst, int cap)
         int si = ps[k][p], n, n2 = 0, i2 = 0;
         float w = psw[k][p], lim = 0;
         if (si < 0) continue;
+        if (p > 0 && ps[k][p - 1] >= 0 && si > ps[k][p - 1] + 1) {
+            /* sub frames passed over (it runs faster than the main here): their
+               DELETED packets still count - SA never deletes an entity missing
+               from a frame, so a vehicle deleted there stayed and slowly rose */
+            int j = si - ps[k][p - 1] > 64 ? si - 64 : ps[k][p - 1] + 1, nd;
+            for (; j < si; j++) {
+                nd = sub_packets(k, j, g_spk, MAXPK);
+                for (i = 0; i < nd && ns < MAXPK; i++) {
+                    u8 t = g_spk[i][0];
+                    short x;
+                    if (t != 13 && t != 14) continue;
+                    if (used + 4 > (int)sizeof(sub_scr)) return -2;
+                    memcpy(sub_scr + used, g_spk[i], 4);
+                    remap_sub(k, sub_scr + used);
+                    x = *(short *)(sub_scr + used + 2);
+                    if (t == 14 && x >= 0 && x < 256) pres_prev[x] = 0;   /* back later: with its PED_HEADER */
+                    g_sall[ns++] = sub_scr + used;
+                    used += 4;
+                }
+            }
+        }
         n = sub_packets(k, si, g_spk, MAXPK);
         if (n < 0) return -2;
         if (w > 1e-3f && si + 1 < subs[k].nf) {                 /* SMOOTH: blend toward the next sub frame */
@@ -3321,7 +3342,7 @@ static struct {
 static short vis[MAXFILES];            /* the listed files (FIND filter): menu.sel / top index vis[] */
 static int nvis;
 #define MENU_ITEMS 3
-#define RE_VERSION "v1.03"                 /* shown at the right end of the F6 panel header */
+#define RE_VERSION "v1.04"                 /* shown at the right end of the F6 panel header */
 
 static void scan(const char *pattern, const char *ext, int prj)
 {
@@ -4467,7 +4488,7 @@ static void __cdecl hk_lookaround(void)
 
 /* ------------------------------------------------------------------- HUD */
 static float g_w, g_h;
-static float g_fs = 0.6f;          /* ReplayEditor.ini [Display] FONT_SCALE / 100 */
+static float g_fs = 0.5f;          /* ReplayEditor.ini [Display] FONT_SCALE / 100 */
 #define K g_fs                     /* text and text-box sizes scale with it */
 
 static void rect(float x0, float y0, float x1, float y1, u8 r, u8 g, u8 b, u8 a)
@@ -5167,7 +5188,7 @@ __declspec(dllexport) int __cdecl RE_Init(void)
             g_smooth = gpi("Playback", "SMOOTH", 1, ini) != 0;
             v = (int)gpi("Music", "VOLUME", 80, ini);
             g_mus_vol0 = v < 0 ? 0 : v > 100 ? 100 : v;
-            v = (int)gpi("Display", "FONT_SCALE", 60, ini);
+            v = (int)gpi("Display", "FONT_SCALE", 50, ini);
             if (v < 40) v = 40;
             if (v > 150) v = 150;
             g_fs = (float)v / 100.0f;

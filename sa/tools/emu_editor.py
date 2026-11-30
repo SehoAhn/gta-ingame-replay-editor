@@ -207,6 +207,7 @@ LONG = len(FS[("docs", "replay.rep")]) > 8 + 8 * 100000      # > 8 buffers: wind
 def loaded_by(name):
     return (LONG and state.get("triggers", 0) > 0) or loaded["name"] == name
 
+VLIVE = {}          # vehicle index -> last play count with a packet (DELETED_VEH removes)
 def interp(addr):
     """PlayBackThisFrameInterpolation 0x45F380 on the address {off, base, slot}
     at addr: plays the frame there and advances the address past its
@@ -226,6 +227,8 @@ def interp(addr):
         if t not in SIZES:
             raise RuntimeError("playback: bad packet %d in slot %d at %d" % (t, slot, off))
         if t == 9 and tm is None: tm = struct.unpack_from("<I", b, off + 4)[0]
+        if t in (1, 2, 15, 16, 17, 18): VLIVE[b[off + 1]] = state["plays"]       # the game's vehicles
+        elif t == 13: VLIVE.pop(struct.unpack_from("<h", b, off + 2)[0], None)
         off += SIZES[t]
         if t == 8:
             break
@@ -621,7 +624,7 @@ check(rd8(MODE) == 0 and status_line() is None, "idle: recording, no editor HUD"
 check(state["ini_path"] == "D:\\Games\\GTA San Andreas\\CLEO\\ReplayEditor.ini", "INI path next to the game: %s" % state["ini_path"])
 frame([0x75]); frame()
 check(rd8(MODE) == 0 and "OPEN IN REPLAY EDITOR" in state["text"] and "PLAY REPLAY" in state["text"], "F6 opens the menu")
-check(abs(max(state["scales"]) - 1920 / 640 * 0.5 * 1.0 * 0.6) < 1e-4, "FONT_SCALE default 60%%: largest text x-scale %.3f" % max(state["scales"]))
+check(abs(max(state["scales"]) - 1920 / 640 * 0.5 * 1.0 * 0.5) < 1e-4, "FONT_SCALE default 50%%: largest text x-scale %.3f" % max(state["scales"]))
 def keystate_dirty():
     return any(uc.mem_read(0xB73190, 0x270)) or any(uc.mem_read(0xB72CB0, 0x270))
 uc.mem_write(0xB73190 + 0x100, b"\xff\x00"); uc.mem_write(0xB72CB0 + 0x100, b"\xff\x00")   # Enter held in the game
@@ -1493,13 +1496,18 @@ check(not merged_ok(frs) and set(r[1] for fr in frs for t, r, _b in fr if t == 4
       "without the sub only the main peds remain")
 exit_ed(); frame([0x75]); frame()                          # unsaved -> second F6
 # PLAY of the project with the sub
+VLIVE.clear()
 open_from_menu(1, SUBP)
-nplay, pls = 0, set()
+nplay, pls, stale, stale_idx = 0, set(), [0], set()
 while rd8(MODE) == 1 and nplay < n_early + 300:
     if nplay % 50 == 0:
         for fr in slot_frames(): pls.update(r[1] for t, r, _b in fr if t == 4)
     nplay += 1; frame()
+    old = {i: state["plays"] - v for i, v in VLIVE.items() if state["plays"] - v > 3}
+    if old: stale.append(max(old.values())); stale_idx.update(old)
 check(nplay >= n_early - 5 and len(pls) >= 2, "PLAY .prj with SUB 1: whole range played (%d frames), two players %s" % (nplay, sorted(pls)))
+check(max(stale) <= 3, "PLAY .prj with SUB 1: no vehicle left without updates (deleted ones are deleted; max %d frames stale, idx %s)"
+      % (max(stale), stale_idx))
 for _ in range(10): frame()
 
 # ---------------- SUB 2 / SUB 3 -------------------------------------------------
@@ -1664,11 +1672,11 @@ for _ in range(10): frame()
 for _ in range(10): frame()
 frame([0x75]); frame()
 check("DELETE PROJECT" in state["text"], "F6 menu has a third item DELETE PROJECT")
-check("v1.03" in state["text"], "F6 panel header shows v1.03")
+check("v1.04" in state["text"], "F6 panel header shows v1.04")
 frame([0x26]); frame()                                    # Up wraps to the third item
 frame([0x0D]); frame()
 names = list_names()
-check("v1.03" in state["text"], "file list header shows v1.03")
+check("v1.04" in state["text"], "file list header shows v1.04")
 check(any(t.startswith("DELETE PROJECT - SELECT") for t in state["text"]) and names and all(n.endswith(".prj") for n in names),
       "DELETE PROJECT lists only .prj files: %s" % names)
 idx = names.index("old.edit.prj")

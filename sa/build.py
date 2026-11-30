@@ -58,8 +58,8 @@ SMOOTH=1
 INI_DISPLAY = """\
 [Display]
 ; size of all Replay Editor texts (menu, help, status, messages) in percent:
-; 100 = original size, 90, 80, 70, 60 (default) ... (allowed 40 - 150)
-FONT_SCALE=60
+; 100 = original size, 90, 80, 70, 60, 50 (default) ... (allowed 40 - 150)
+FONT_SCALE=50
 """
 INI_KEYS = """\
 [Keys]
