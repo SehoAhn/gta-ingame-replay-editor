@@ -924,7 +924,7 @@ static void poll_keys(void)
 {
     static const u8 used[] = { 0x08, 0x09, 0x0D, 0x10, 0x11, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
                                0x27, 0x28, 0x2E, 0x31, 0x32, 0x33, 0x34, 0x35, 'A', 'B', 'C', 'D', 'E', 'F',
-                               'H', 'I', 'K', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'W', 'Z', 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
+                               'H', 'I', 'K', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'W', 'Z', 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
                                0xBB, 0xBC, 0xBD, 0xBE, 0xDB, 0xDD };
     static u8 inused[256];
     int i;
@@ -1028,15 +1028,37 @@ static float playback_t(void)
 #define G16(a) (*(volatile short *)(a))
 enum { TR_CAM, TR_WEATHER, TR_TIME, TR_SUB, TR_N };
 static const char *TR_NAME[TR_N] = { "CAMERA", "WEATHER", "TIME", "SUB 1" };
-static const char *track_name(int tr)                 /* SUB 1 .. SUB 9 for tr >= TR_SUB */
+/* MUSIC track (one .mp3, editor only): after TIME while the project has one,
+   the SUB n tracks follow it */
+static struct {
+    int on;                            /* the project has music (name / off / vol) */
+    char name[260];
+    int off, vol;                      /* start: ms from the main start; volume % */
+    int ok;                            /* decoded (0: file missing / not playable) */
+    short *pcm;                        /* stereo frames, L R */
+    int n, hz, len_ms, muted;
+} g_mus;
+static int g_mus_vol0 = 80;            /* ReplayEditor.ini [Music] VOLUME: volume of new music */
+#define SUB0 (TR_SUB + (g_mus.on ? 1 : 0))     /* the SUB 1 track */
+static int is_mus(int tr) { return g_mus.on && tr == TR_SUB; }
+static struct { int on; char name[260]; int off, vol; } ld_mus;   /* the music of the last read_prj (v7) */
+static void mus_pick(const char *name);
+static void mus_shift(int ms);
+static void mus_keys(void);
+static void mus_lane(float x0, float x1, float y, float yb);
+static void mus_unload(void);
+static void mus_load_prj(void);
+static void mus_picker(void);
+static const char *track_name(int tr)                 /* MUSIC, SUB 1 .. SUB 9 for tr >= TR_SUB */
 {
     static char nm[MAXSUB][8];
-    int k = tr - TR_SUB;
+    int k = tr - SUB0;
+    if (is_mus(tr)) return "MUSIC";
     if (tr < TR_SUB) return TR_NAME[tr];
     nm[k][0] = 'S'; nm[k][1] = 'U'; nm[k][2] = 'B'; nm[k][3] = ' '; nm[k][4] = (char)('1' + k); nm[k][5] = 0;
     return nm[k];
 }
-static int ntracks(void) { return TR_SUB + g_nsub; }          /* a SUB n track for every sub */
+static int ntracks(void) { return SUB0 + g_nsub; }            /* MUSIC (if set), a SUB n track for every sub */
 #define NWEATHER 7
 static const char *WEATHER_NAME[NWEATHER] = { "SUNNY", "CLOUDY", "RAINY", "FOGGY", "EXTRA SUNNY", "HURRICANE", "EXTRA COLOURS" };
 static const u8 WEATHER_COL[NWEATHER][3] = { { 255, 205, 60 }, { 150, 160, 175 }, { 60, 110, 230 }, { 205, 205, 205 },
@@ -1547,9 +1569,11 @@ static int start_window(void)
        0 = not embedded) -> the project loads even without its .rep
    nfr/t0/t1 identify the recording of the source .rep */
 #define PRJ_MAGIC 0x4A525052u                     /* "RPRJ" */
-#define PRJ_VERSION 5                             /* 4: + weather / time keys before the replay
+#define PRJ_VERSION 6                             /* 4: + weather / time keys before the replay
                                                      5: key / mark positions in ms from the main start
-                                                        + SUB 1 (name, offset, the sub .rep) at the end */
+                                                        + SUB 1 (name, offset, the sub .rep) at the end
+                                                     6: + music: u32 on, name 260 (an .mp3 of the user
+                                                        folder, not its data), s32 start ms, s32 volume % */
 #define REP_MAX (8 + MAXCH * BUFSZ)
 #define TMP_REP "ReplayEditor.tmp"                /* embedded replay extracted for the game's loader */
 typedef struct { u32 magic, version, nfr, t0, t1; int in, out, nkf; char src[260]; } PrjHdr;
@@ -1609,7 +1633,7 @@ static int read_prj(const char *name, PrjHdr *h, Key *keys, u32 *rep_size, int w
     fh = pCreateFileA(name, 0x80000000, 1, 0, 3, 0x80, 0);   /* GENERIC_READ, OPEN_EXISTING */
     if (fh == (void *)-1) return 0;
     ok = pReadFile(fh, h, sizeof(*h), &r, 0) && r == sizeof(*h) && h->magic == PRJ_MAGIC
-         && h->version >= 2 && h->version <= 5 && h->nfr > 0 && h->nkf >= 0 && h->nkf <= MAXKF
+         && h->version >= 2 && h->version <= 6 && h->nfr > 0 && h->nkf >= 0 && h->nkf <= MAXKF
          && (h->version >= 5 || (h->in >= 0 && h->in <= h->out && h->out < (int)h->nfr));
     if (ok) ld_version = h->version;
     if (ok) {
@@ -1671,6 +1695,18 @@ static int read_prj(const char *name, PrjHdr *h, Key *keys, u32 *rep_size, int w
             }
         }
         if (!ok) g_nsub = 0;
+    }
+    memset(&ld_mus, 0, sizeof(ld_mus));
+    if (ok && want_rep && h->version >= 6) {                  /* music: name, start, volume */
+        u32 on = 0;
+        int good = pReadFile(fh, &on, 4, &r, 0) && r == 4 && pReadFile(fh, ld_mus.name, 260, &r, 0) && r == 260
+                   && pReadFile(fh, &ld_mus.off, 4, &r, 0) && r == 4 && pReadFile(fh, &ld_mus.vol, 4, &r, 0) && r == 4;
+        ld_mus.name[259] = 0;
+        ld_mus.on = good && on && ld_mus.name[0];
+        if (ld_mus.vol < 0) ld_mus.vol = 0;
+        if (ld_mus.vol > 100) ld_mus.vol = 100;
+        if (ld_mus.off > 600000 || ld_mus.off < -600000) ld_mus.off = 0;
+        if (!ld_mus.on) memset(&ld_mus, 0, sizeof(ld_mus));
     }
     pCloseHandle(fh);
     return ok;
@@ -1778,6 +1814,17 @@ static int write_prj(const char *name)
         pWriteFile(fh, &S->len, 4, &we, 0); wsub += we;
         pWriteFile(fh, S->data, S->len, &we, 0); wsub += we;
         need += 268 + S->len;
+    }
+    {                                                       /* music: the .mp3's name only */
+        static char nm[260];
+        u32 on = (u32)g_mus.on;
+        memset(nm, 0, sizeof(nm));
+        if (g_mus.on) scopy(nm, g_mus.name, sizeof(nm));
+        pWriteFile(fh, &on, 4, &we, 0); wsub += we;
+        pWriteFile(fh, nm, 260, &we, 0); wsub += we;
+        pWriteFile(fh, &g_mus.off, 4, &we, 0); wsub += we;
+        pWriteFile(fh, &g_mus.vol, 4, &we, 0); wsub += we;
+        need += 272;
     }
     pCloseHandle(fh);
     ok = w1 == sizeof(h) && w2 == sizeof(Key) * (u32)nall && w3 == 4 && w4 == g_srclen
@@ -1962,6 +2009,7 @@ static int start_session(const char *load, const char *src)
     char line[96], *e;
     int n;
     g_win = 0;
+    mus_unload(); g_mus.on = 0; g_mus.muted = 0; g_mus.name[0] = 0;
     if (load && g_srclen <= DIRECT_MAX && !g_nsub) {
         if (!play_file(load)) return 0;
         if (!g_srclen) src_from_game();
@@ -2116,6 +2164,7 @@ static void open_project(const char *name, int viewer)
     }
     e = sput(line, "PROJECT LOADED - "); e = iput(e, nkf, 0); e = sput(e, " KEYFRAMES - "); dput(e, h.src, 50);
     message(line, 1500);
+    mus_load_prj();                            /* the editor only (not F6 PLAY) */
 }
 
 /* PLAY of a .rep bigger than 8 buffers: the window player, no edits */
@@ -2137,6 +2186,7 @@ static void play_long(const char *name)
 
 static void exit_editor(void)
 {
+    mus_unload(); g_mus.on = 0; g_mus.muted = 0;
     g_win = 0;
     g_nsub = 0;
     looks_unload();
@@ -2938,6 +2988,7 @@ static void looks_load(void)
 /* ------------------------------------------------------ SUB 1 .. SUB 9 editing */
 static u32 g_subdel_until;
 static int g_pick_slot;                    /* the sub the picker fills (= g_nsub: a new one) */
+static int g_pick_mus;                     /* the picker chooses the music (.mp3) */
 
 /* rebuild the project table after a sub change; keys, marks and the shown
    moment of the main replay stay where they are */
@@ -3031,7 +3082,7 @@ static void attach_sub(int k, const char *name)
         error_name("CANNOT USE AS SUB REPLAY: ", name);
         if (!added) { drop_sub(k); build_remap(); }
     }
-    ed.track = ok ? TR_SUB + k : (g_nsub ? TR_SUB + g_nsub - 1 : TR_CAM);
+    ed.track = ok ? SUB0 + k : (g_nsub ? SUB0 + g_nsub - 1 : TR_CAM);
     looks_load();                                  /* before the frames are encoded (colours, models) */
     rebuild_project();
     if (!ok) return;
@@ -3046,7 +3097,7 @@ static void remove_sub(int k)
     drop_sub(k);
     build_remap();
     looks_load();
-    ed.track = g_nsub ? TR_SUB + (k < g_nsub ? k : g_nsub - 1) : TR_CAM;
+    ed.track = g_nsub ? SUB0 + (k < g_nsub ? k : g_nsub - 1) : TR_CAM;
     rebuild_project();
     e = subname_put(line, k); sput(e, " REMOVED");
     message(line, 1000);
@@ -3133,14 +3184,17 @@ static int newer(const FileEnt *a, const FileEnt *b)
 }
 
 static void build_vis(const char *keep);
-static void list_files(int which)          /* 0 all, 1 .prj only, 2 .rep only */
+static void list_files(int which)          /* 0 all, 1 .prj only, 2 .rep only, 3 .mp3 */
 {
     static FileEnt tmp;
     int i, j;
     nfiles = 0;
     cwd_docs();
-    if (which != 1) scan("*.rep", ".rep", 0);
-    if (which != 2) scan("*.prj", ".prj", 1);
+    if (which == 3) scan("*.mp3", ".mp3", 0);
+    else {
+        if (which != 1) scan("*.rep", ".rep", 0);
+        if (which != 2) scan("*.prj", ".prj", 1);
+    }
     cwd_game();
     for (i = 1; i < nfiles; i++) {                               /* newest first */
         tmp = files[i];
@@ -3359,6 +3413,7 @@ static int menu_keys_down(void)
 
 static void choose(const FileEnt *f, int mode)
 {
+    if (mode == 3 && g_pick_mus) { mus_pick(f->name); return; }
     if (mode == 3) { attach_sub(g_pick_slot, f->name); return; }
     if (mode == 0) {
         if (f->prj) open_project(f->name, 0);
@@ -3440,6 +3495,7 @@ static void menu_update(void)
 /* SUB 1 track, K: pick a .rep in the editor */
 static void sub_picker(void)
 {
+    g_pick_mus = 0;
     menu.open = 1; menu.page = 1; menu.mode = 3; menu.sel = 0; menu.top = 0;
     menu.del_confirm = 0; menu.note_until = 0; menu.confirm_until = 0;
     menu.find[0] = 0; menu.finding = 0; menu.renaming = 0; g_typing = 0;
@@ -3450,7 +3506,7 @@ static void sub_picker(void)
 /* K / DEL on the SUB 1 track ([ / ] in move_key) */
 static void sub_keys(void)
 {
-    int k = ed.track - TR_SUB;
+    int k = ed.track - SUB0;
     if (k < 0 || k >= g_nsub) return;
     if (pressed('K')) { g_pick_slot = k; sub_picker(); }
     if (pressed(0x2E)) {
@@ -3465,9 +3521,10 @@ static void move_key(int dir)
 {
     char line[96], *e;
     int tr = ed.track, i, n, *pf, *pn = 0, nf;
-    if (tr >= TR_SUB) {
-        if (tr - TR_SUB >= g_nsub) { message("NO SUB REPLAY - N: ADD ONE", 700); return; }
-        shift_sub(tr - TR_SUB, dir * (key_now[0x10] ? 1000 : sub_step()));
+    if (is_mus(tr)) { mus_shift(dir * (key_now[0x10] ? 1000 : sub_step())); return; }
+    if (tr >= SUB0) {
+        if (tr - SUB0 >= g_nsub) { message("NO SUB REPLAY - N: ADD ONE", 700); return; }
+        shift_sub(tr - SUB0, dir * (key_now[0x10] ? 1000 : sub_step()));
         return;
     }
     if (tr == TR_CAM) { i = ed.sel; n = nkf; }
@@ -3549,6 +3606,310 @@ static void env_keys(int f, int shift)
     if (pressed('B')) { k[i].cut = (u8)ip_next(k[i].cut, 1, shift ? -1 : 1); ed.dirty = 1; env_toast(tr, i, " - FRAME "); }
 }
 
+/* ------------------------------------------------------------------ music
+   The MUSIC track plays an .mp3 of the user folder in the editor (not in
+   F6 PLAY). The file is decoded whole (mp3dec.c, minimp3) into 16-bit stereo
+   PCM; a player thread feeds it to waveOut (winmm) in 40 ms blocks. The game
+   thread only sends commands (play from frame x / stop) and a heartbeat every
+   game frame: when the game stops calling (pause menu, loading, window in the
+   background) the music stops by itself. The music follows the project time
+   on screen (one recorded frame per game frame); more than 200 ms apart ->
+   played again from there. Only at speed x1. */
+int mp3_decode(const u8 *p, int len, short *out, int cap, int *hz);
+#define MUS_MAX_S    600               /* 10 minutes */
+#define MUS_FILE_MAX (64u << 20)
+#define MUS_NBUF     6
+#define MUS_BLOCK    2048              /* frames per block: 40 ms at up to 51 kHz */
+typedef struct { char *data; u32 len, rec, user, flags, loops; void *next; u32 rsv; } WaveHdr;
+typedef u32 (__stdcall *WoOpenFn)(void **, u32, const void *, u32, u32, u32);
+typedef u32 (__stdcall *WoHdrFn)(void *, WaveHdr *, u32);
+typedef u32 (__stdcall *WoFn)(void *);
+typedef u32 (__stdcall *WoPosFn)(void *, u32 *, u32);
+typedef void *(__stdcall *CreateThreadFn)(void *, u32, void *, void *, u32, u32 *);
+typedef void (__stdcall *SleepFn)(u32);
+static WoOpenFn pwoOpen;
+static WoHdrFn pwoPrepare, pwoUnprepare, pwoWrite;
+static WoFn pwoReset, pwoClose;
+static WoPosFn pwoGetPos;
+static CreateThreadFn pCreateThread;
+static SleepFn pSleep;
+static void *g_mthread;                /* the player thread (0: its steps run on the game thread) */
+static volatile struct {
+    int seq, ack;                      /* command number (game thread) / the last one done (player) */
+    int play, from;                    /* the command: play from stereo frame 'from' (< 0: silence first) / stop */
+    short *pcm;
+    int n, hz;
+    u32 beat;                          /* the game thread's last tick (now_ms) */
+    int gain;                          /* 0 .. 256 */
+    int pos, playing, err;             /* player: frame heard now, playing, no output device */
+} mw;
+static int mw_cmd_play, mw_err_shown;
+static u32 mw_cmd_ms;
+/* player state: player thread only */
+static void *wo_dev;
+static int wo_hz, wo_seen, wo_playing, wo_base, wo_cur, wo_inq[MUS_NBUF];
+static WaveHdr wo_hdr[MUS_NBUF];
+static short wo_buf[MUS_NBUF][2 * MUS_BLOCK];
+
+static void wo_stop(void)
+{
+    int i;
+    if (wo_dev && pwoReset) pwoReset(wo_dev);           /* all blocks back (done), position 0 */
+    for (i = 0; i < MUS_NBUF; i++) wo_inq[i] = 0;
+    wo_playing = 0;
+}
+static void wo_close(void)
+{
+    int i;
+    wo_stop();
+    if (!wo_dev) return;
+    for (i = 0; i < MUS_NBUF; i++) pwoUnprepare(wo_dev, &wo_hdr[i], sizeof(WaveHdr));
+    pwoClose(wo_dev);
+    wo_dev = 0; wo_hz = 0;
+}
+static int wo_open(int hz)
+{
+    u16 f[9];                                           /* WAVEFORMATEX: PCM 16-bit stereo */
+    u32 v;
+    int i;
+    if (wo_dev && wo_hz == hz) return 1;
+    wo_close();
+    if (!pwoOpen || !pwoPrepare || !pwoUnprepare || !pwoWrite || !pwoReset || !pwoClose || !pwoGetPos
+        || hz < 8000 || hz / 25 > MUS_BLOCK) return 0;
+    f[0] = 1; f[1] = 2;
+    v = (u32)hz; memcpy(f + 2, &v, 4);
+    v = (u32)hz * 4; memcpy(f + 4, &v, 4);
+    f[6] = 4; f[7] = 16; f[8] = 0;
+    if (pwoOpen(&wo_dev, 0xFFFFFFFFu, f, 0, 0, 0) != 0) { wo_dev = 0; return 0; }   /* WAVE_MAPPER, no callback */
+    wo_hz = hz;
+    for (i = 0; i < MUS_NBUF; i++) {
+        memset(&wo_hdr[i], 0, sizeof(WaveHdr));
+        wo_hdr[i].data = (char *)wo_buf[i];
+        wo_hdr[i].len = (u32)(hz / 25) * 4;             /* 40 ms */
+        pwoPrepare(wo_dev, &wo_hdr[i], sizeof(WaveHdr));
+    }
+    return 1;
+}
+
+/* one pass of the player (every 10 ms on its thread) */
+__declspec(dllexport) void __cdecl RE_MusicStep(void)
+{
+    int i, seq = mw.seq;
+    if (seq != wo_seen) {                               /* a new command */
+        wo_seen = seq;
+        wo_stop();
+        if (mw.play && mw.pcm && mw.n > 0) {
+            if (wo_open(mw.hz)) { wo_playing = 1; wo_base = wo_cur = mw.from; mw.pos = mw.from; }
+            else mw.err = 1;
+        }
+        mw.ack = seq;
+    }
+    if (wo_playing && (int)(now_ms() - mw.beat) > 250) wo_stop();     /* the game stopped calling */
+    if (wo_playing) {
+        int cnt = wo_hz / 25, g = mw.gain, n = mw.n;
+        const short *pcm = mw.pcm;
+        u32 mm[3];
+        for (i = 0; i < MUS_NBUF; i++) {
+            WaveHdr *h = &wo_hdr[i];
+            short *d = wo_buf[i];
+            int j;
+            if (wo_inq[i] && !(h->flags & 1)) continue;   /* WHDR_DONE not set: still queued */
+            for (j = 0; j < cnt; j++, wo_cur++) {
+                int l = 0, r = 0;
+                if (wo_cur >= 0 && wo_cur < n) { l = pcm[2 * wo_cur] * g >> 8; r = pcm[2 * wo_cur + 1] * g >> 8; }
+                d[2 * j] = (short)l; d[2 * j + 1] = (short)r;
+            }
+            h->flags &= ~1u;
+            pwoWrite(wo_dev, h, sizeof(WaveHdr));
+            wo_inq[i] = 1;
+        }
+        mm[0] = 2; mm[1] = mm[2] = 0;                   /* TIME_SAMPLES (the driver may answer in bytes) */
+        if (pwoGetPos(wo_dev, mm, 12) == 0) mw.pos = wo_base + (int)(mm[0] == 4 ? mm[1] / 4 : mm[1]);
+    }
+    mw.playing = wo_playing;
+}
+
+static u32 __stdcall mus_thread(void *a)
+{
+    (void)a;
+    for (;;) { RE_MusicStep(); pSleep(10); }
+}
+
+static void mus_send(int play, int from)
+{
+    mw.pcm = g_mus.pcm; mw.n = g_mus.n; mw.hz = g_mus.hz;
+    mw.from = from; mw.play = play;
+    mw.seq = mw.seq + 1;
+    mw_cmd_play = play; mw_cmd_ms = now_ms();
+    if (!g_mthread) RE_MusicStep();
+}
+static void mus_wait(void)                             /* until the player did the last command */
+{
+    int i;
+    for (i = 0; i < 200 && mw.ack != mw.seq; i++) { if (g_mthread) pSleep(2); else RE_MusicStep(); }
+}
+static void mus_unload(void)
+{
+    mus_send(0, 0);
+    mus_wait();
+    if (g_mus.pcm && pVirtualFree) pVirtualFree(g_mus.pcm, 0, 0x8000);
+    g_mus.pcm = 0; g_mus.n = 0; g_mus.ok = 0; g_mus.len_ms = 0;
+}
+
+/* name (user folder) -> g_mus.pcm. 1 ok, 0 not found, -1 not playable, -2 too long, -3 no memory */
+static int mus_load(const char *name)
+{
+    void *fh;
+    u32 size, r = 0;
+    u8 *buf = 0;
+    int cnt, hz = 0, res = -1;
+    mus_unload();
+    mw.err = 0; mw_err_shown = 0;
+    if (!pCreateFileA || !pReadFile || !pGetFileSize || !pVirtualAlloc) return 0;
+    cwd_docs();
+    fh = pCreateFileA(name, 0x80000000, 1, 0, 3, 0x80, 0);
+    cwd_game();
+    if (fh == (void *)-1) return 0;
+    size = pGetFileSize(fh, 0);
+    if (size > 0 && size <= MUS_FILE_MAX) {
+        buf = (u8 *)pVirtualAlloc(0, size, 0x3000, 4);
+        res = !buf ? -3 : pReadFile(fh, buf, size, &r, 0) && r == size ? 1 : -1;
+    }
+    pCloseHandle(fh);
+    if (res == 1) {
+        cnt = mp3_decode(buf, (int)size, 0, 0, &hz);
+        if (cnt <= 0 || hz < 8000) res = -1;
+        else if (cnt / hz > MUS_MAX_S) res = -2;
+        else if (!(g_mus.pcm = (short *)pVirtualAlloc(0, (u32)cnt * 4, 0x3000, 4))) res = -3;
+        else {
+            g_mus.n = mp3_decode(buf, (int)size, g_mus.pcm, cnt, &hz);
+            if (g_mus.n > cnt) g_mus.n = cnt;
+            g_mus.hz = hz;
+            g_mus.len_ms = g_mus.n / hz * 1000 + g_mus.n % hz * 1000 / hz;
+            g_mus.ok = g_mus.n > 0;
+            if (!g_mus.ok) res = -1;
+        }
+    }
+    if (buf && pVirtualFree) pVirtualFree(buf, 0, 0x8000);
+    if (res != 1) mus_unload();
+    if (res == 1 && !g_mthread && pCreateThread && pSleep) g_mthread = pCreateThread(0, 0, (void *)mus_thread, 0, 0, 0);
+    return res;
+}
+
+static void mus_error(int res, const char *name)
+{
+    error_name(res == 0 ? "MUSIC FILE NOT FOUND: " : res == -2 ? "MUSIC TOO LONG (MAX 10 MIN): "
+               : res == -3 ? "NOT ENOUGH MEMORY FOR THE MUSIC: " : "NOT A PLAYABLE .mp3: ", name);
+}
+
+/* the project time on screen (ms from the main start) */
+static int mus_T(void)
+{
+    int f = shown_frame();
+    if (f < 0 || nfr <= 0) return 0;
+    return rel_ms(f);
+}
+
+/* every game frame (CReplay::Update): play / stop / follow the project time */
+static void mus_tick(void)
+{
+    int want, target, d;
+    mw.beat = now_ms();
+    mw.gain = g_mus.muted ? 0 : g_mus.vol * 256 / 100;
+    want = g_mus.ok && ed.active && !ed.viewer && !ed.paused && ed.speed == 2 && !menu.open && G8(A_MODE) == 1;
+    if (!want) { if (mw_cmd_play) mus_send(0, 0); }
+    else {
+        target = (int)((float)(mus_T() - g_mus.off) * (float)g_mus.hz / 1000.0f);
+        d = mw.pos - target;
+        if (d < 0) d = -d;
+        if (!mw_cmd_play || (mw.ack == mw.seq && !mw.playing && !mw.err)
+            || (mw.ack == mw.seq && mw.playing && (int)(now_ms() - mw_cmd_ms) > 300
+                && d > g_mus.hz / 1000 * 200))
+            mus_send(1, target);
+    }
+    if (mw.err && !mw_err_shown) { mw_err_shown = 1; message("MUSIC: NO SOUND OUTPUT (waveOut)", 2000); logs("music: waveOutOpen failed"); }
+    if (!g_mthread) RE_MusicStep();
+}
+
+static void mus_picker(void)
+{
+    sub_picker();
+    g_pick_mus = 1;
+    list_files(3);
+}
+
+static void mus_pick(const char *name)
+{
+    char line[160], *e;
+    int had = g_mus.on, res;
+    static char old[260];
+    scopy(old, g_mus.name, sizeof(old));
+    res = mus_load(name);
+    if (res != 1) {
+        mus_error(res, name);
+        if (had && old[0]) mus_load(old);                  /* keep the music there was */
+        return;
+    }
+    if (!had) { g_mus.off = mus_T(); g_mus.vol = g_mus_vol0; g_mus.muted = 0; }
+    g_mus.on = 1;
+    scopy(g_mus.name, name, sizeof(g_mus.name));
+    ed.track = TR_SUB;                                     /* the MUSIC track */
+    ed.dirty = 1;
+    e = sput(line, had ? "MUSIC CHANGED - " : "MUSIC ADDED - "); dput(e, name, 60);
+    message(line, 1500);
+    logs(line);
+}
+
+static void mus_shift(int ms)
+{
+    char line[96], *e;
+    g_mus.off += ms;
+    if (g_mus.off > 600000) g_mus.off = 600000;
+    if (g_mus.off < -600000) g_mus.off = -600000;
+    ed.dirty = 1;
+    e = sput(line, "MUSIC START "); offs_put(e, g_mus.off);
+    message(line, 700);
+}
+
+static u32 g_musdel_until;
+/* K / DEL / , . on the MUSIC track ([ / ] in move_key) */
+static void mus_keys(void)
+{
+    int d = repeat(0xBE) ? 10 : repeat(0xBC) ? -10 : 0;
+    if (pressed('K')) mus_picker();
+    if (pressed(0x2E)) {
+        if ((int)(g_musdel_until - now_ms()) > 0) {
+            g_musdel_until = 0;
+            mus_unload();
+            g_mus.on = 0; g_mus.muted = 0; g_mus.name[0] = 0;
+            ed.track = TR_TIME;
+            ed.dirty = 1;
+            message("MUSIC REMOVED", 1000);
+        } else { g_musdel_until = now_ms() + 3000; message("DEL AGAIN: REMOVE THE MUSIC", 3000); }
+    }
+    if (d) {
+        char line[40], *e;
+        g_mus.vol += d;
+        if (g_mus.vol < 0) g_mus.vol = 0;
+        if (g_mus.vol > 100) g_mus.vol = 100;
+        ed.dirty = 1;
+        e = sput(line, "MUSIC VOLUME "); e = iput(e, g_mus.vol, 0); sput(e, "%");
+        message(line, 700);
+    }
+}
+
+/* ld_mus (read_prj) -> the music of the opened project */
+static void mus_load_prj(void)
+{
+    int res;
+    if (!ld_mus.on) return;
+    g_mus.on = 1; g_mus.muted = 0;
+    scopy(g_mus.name, ld_mus.name, sizeof(g_mus.name));
+    g_mus.off = ld_mus.off; g_mus.vol = ld_mus.vol;
+    res = mus_load(g_mus.name);
+    if (res != 1) mus_error(res, g_mus.name);
+}
+
 static void __cdecl hk_update(void)
 {
     int shift, f, i;
@@ -3559,6 +3920,7 @@ static void __cdecl hk_update(void)
     now = pTimeGetTime ? pTimeGetTime() : ed.last_ms + 33;
     dt = fclamp((float)(int)(now - ed.last_ms) * 0.001f, 0.0f, 0.1f);
     ed.last_ms = now;
+    mus_tick();
     if (ed.active && G8(A_MODE) != 1) {
         ed.active = 0; ed.viewer = 0; g_win = 0; GF(A_FOV) = REPLAY_FOV; logs("playback ended outside the editor");
         g_nsub = 0; looks_unload(); dff_unregister();
@@ -3641,10 +4003,16 @@ static void __cdecl hk_update(void)
         if (g_nsub >= MAXSUB) message("UP TO 9 SUB REPLAYS - K ON A SUB TRACK REPLACES ONE", 1500);
         else { g_pick_slot = g_nsub; sub_picker(); }
     }
+    if (pressed('U')) mus_picker();                        /* U: add / change the music */
+    if (pressed('M')) {                                    /* M: mute */
+        if (!g_mus.on) message("NO MUSIC - U: ADD AN .mp3", 1000);
+        else { g_mus.muted = !g_mus.muted; message(g_mus.muted ? "MUSIC MUTED" : "MUSIC ON", 700); }
+    }
     f = shown_frame();
     if (repeat(0xDB)) { move_key(-1); f = shown_frame(); }      /* [ */
     if (repeat(0xDD)) { move_key(1); f = shown_frame(); }       /* ] */
-    if (ed.track >= TR_SUB) { sub_keys(); goto keys_done; }
+    if (is_mus(ed.track)) { mus_keys(); goto keys_done; }
+    if (ed.track >= SUB0) { sub_keys(); goto keys_done; }
     if (ed.track != TR_CAM) { env_keys(f, shift); goto keys_done; }
     if (pressed('K') && f >= 0) {
         Pose p;
@@ -3793,9 +4161,11 @@ static const char *HELP[] = {
     "KEYFRAMES  K: ADD/UPDATE AT THIS FRAME    DEL: DELETE SELECTED    [ / ]: MOVE SELECTED -/+1 FRAME",
     "                PGUP/PGDN: PREVIOUS/NEXT    T / SHIFT+T: TYPE / TARGET    B / SHIFT+B: INTERPOLATION (SMOOTH, LINEAR, EASE.., CUT)",
     "                P: PREVIEW FROM START MARK",
-    "TRACKS     UP/DOWN: SELECT TRACK (CAMERA / WEATHER / TIME / SUB 1..9)    N: ADD A SUB REPLAY (UP TO 9)",
+    "TRACKS     UP/DOWN: SELECT TRACK (CAMERA / WEATHER / TIME / MUSIC / SUB 1..9)    N: ADD A SUB REPLAY (UP TO 9)",
     "                WEATHER  T OR ,/.: CHANGE TYPE        TIME  ,/.: -/+ 10 MIN (SHIFT: 1 HOUR)",
     "                SUB n  K: REPLACE SUB REPLAY    DEL: REMOVE    [ / ]: MOVE -/+1 FRAME (SHIFT: 1 SEC)",
+    "MUSIC        U: ADD / CHANGE AN .mp3 (USER FOLDER)    M: MUTE ON/OFF",
+    "                MUSIC TRACK  K: CHANGE    DEL: REMOVE    [ / ]: MOVE -/+1 FRAME (SHIFT: 1 SEC)    ,/.: VOLUME -/+10%",
     "TRIM         I: SET START    O: SET END    SHIFT+I/O: RESET",
     "SAVE         \2: SAVE PROJECT",
     "                \3: SAVE AS NEW PROJECT",
@@ -3851,6 +4221,18 @@ static void time_col(u8 *o, float m)                    /* night blue .. day yel
     lerp_col(o, NIGHT, DAY, d);
 }
 
+/* MUSIC lane: the song's span (green; only a grey start mark when its file is not loaded) */
+static void mus_lane(float x0, float x1, float y, float yb)
+{
+    int a, b, t0 = g_mus.off, t1 = g_mus.off + (g_mus.ok ? g_mus.len_ms : 0);
+    float xa, xb;
+    if (nfr <= 0 || t1 < rel_ms(0) || t0 > rel_ms(nfr - 1)) return;
+    a = frame_at_ms(t0); b = frame_at_ms(t1);
+    xa = frame_x((float)a, x0, x1); xb = frame_x((float)b, x0, x1);
+    if (g_mus.ok) rect(xa, y + g_h * 0.003f, xb, yb - g_h * 0.003f, 60, 190, 120, g_mus.muted ? 90 : 220);
+    if (t0 >= rel_ms(0)) rect(xa - 3.0f, y, xa + 3.0f, yb, g_mus.ok ? 120 : 130, g_mus.ok ? 240 : 130, g_mus.ok ? 170 : 130, 255);
+}
+
 /* one lane: value-coloured segments (gradient when SMOOTH) and key markers */
 static void draw_lane(int tr, float x0, float x1, float y, int selected)
 {
@@ -3858,8 +4240,9 @@ static void draw_lane(int tr, float x0, float x1, float y, int selected)
     float yb = y + g_h * lane_h();
     u8 c0[3], c1[3], c[3];
     rect(x0, y, x1, yb, 40, 40, 40, selected ? 230 : 170);
-    if (tr >= TR_SUB) {                                    /* sub span (purple), main span (blue line) */
-        int a = -1, b = -1, k = tr - TR_SUB;
+    if (is_mus(tr)) { mus_lane(x0, x1, y, yb); return; }
+    if (tr >= SUB0) {                                      /* sub span (purple), main span (blue line) */
+        int a = -1, b = -1, k = tr - SUB0;
         for (i = 0; i < nfr && k < g_nsub; i++) if (ps[k][i] >= 0) { if (a < 0) a = i; b = i; }
         if (k < g_nsub && a >= 0)
             rect(frame_x((float)a, x0, x1), y + g_h * 0.003f, frame_x((float)b, x0, x1), yb - g_h * 0.005f, 192, 38, 211, 220);
@@ -3932,6 +4315,7 @@ static void draw_editor_hud(void)
         Pose pp;
         if (!eval_path((float)f, &pp)) e = sput(e, "   NO MAIN HERE: ADD A CAMERA KEY");
     }
+    if (g_mus.on && g_mus.muted) e = sput(e, "   MUTED");
     if (ed.dirty) sput(e, "   * UNSAVED");
     text(g_w * 0.05f, top + g_h * 0.012f * K, 0.9f, 255, 255, 255, line);
 
@@ -3950,8 +4334,15 @@ static void draw_editor_hud(void)
         }
         if (at >= 0) e = sput(e, "    [ON KEYFRAME]");
         if (ed.freecam) { e = sput(e, "    FOV "); iput(e, (int)(ed.fc.fov + 0.5f), 0); }
-    } else if (ed.track >= TR_SUB) {
-        int k = ed.track - TR_SUB;
+    } else if (is_mus(ed.track)) {
+        e = sput(e, "      MUSIC: "); e = dput(e, g_mus.name, 40);
+        e = sput(e, "    START "); e = offs_put(e, g_mus.off);
+        if (g_mus.ok) { e = sput(e, "    LENGTH "); e = tput(e, (u32)g_mus.len_ms); }
+        else e = sput(e, "    FILE NOT LOADED");
+        e = sput(e, "    VOLUME "); e = iput(e, g_mus.vol, 0); e = sput(e, "%");
+        if (g_mus.muted) sput(e, "  (MUTED)");
+    } else if (ed.track >= SUB0) {
+        int k = ed.track - SUB0;
         e = sput(e, "      "); e = sput(e, track_name(ed.track)); e = sput(e, ": ");
         if (k < g_nsub) {
             Sub *S = &subs[k];
@@ -4041,13 +4432,14 @@ static void draw_menu(void)
     rect(x0, y0, x1, y1, 0, 0, 0, 205);
     rect(x0, y0, x0 + g_w * 0.004f, y1, 235, 125, 40, 240);
     {
-        char *t = sput(title3, g_pick_slot < g_nsub ? "REPLACE " : "ADD ");
-        t = subname_put(t, g_pick_slot); sput(t, " - SELECT A .rep FILE");
+        char *t;
+        if (g_pick_mus) sput(title3, g_mus.on ? "CHANGE MUSIC - SELECT AN .mp3 FILE" : "ADD MUSIC - SELECT AN .mp3 FILE");
+        else { t = sput(title3, g_pick_slot < g_nsub ? "REPLACE " : "ADD "); t = subname_put(t, g_pick_slot); sput(t, " - SELECT A .rep FILE"); }
     }
     text(x0 + g_w * 0.025f * K, y0 + lh * 0.4f, 1.0f, 235, 125, 40, TITLES[menu.mode]);
     text(x1 - g_w * 0.045f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
     if (nfiles == 0)
-        text(x0 + g_w * 0.030f * K, y0 + lh * 1.8f, 0.8f, 255, 210, 120, menu.mode == 3 ? "NO .rep FILES IN THE USER FOLDER" : menu.mode == 2 ? "NO .prj FILES IN THE USER FOLDER"
+        text(x0 + g_w * 0.030f * K, y0 + lh * 1.8f, 0.8f, 255, 210, 120, menu.mode == 3 ? (g_pick_mus ? "NO .mp3 FILES IN THE USER FOLDER" : "NO .rep FILES IN THE USER FOLDER") : menu.mode == 2 ? "NO .prj FILES IN THE USER FOLDER"
              : "NO .rep OR .prj FILES IN THE USER FOLDER (F2 SAVES replay.rep THERE)");
     else if (nvis == 0) {
         e = sput(line, "NO FILES MATCH \""); e = sput(e, menu.find); sput(e, "\"");
@@ -4220,6 +4612,7 @@ static void __cdecl hk_rwterm(void)
 {
     if (ed.active || ed.viewer || G8(A_MODE) == 1 || nlk_dff) {
         logs("game exit with the editor open: closing it first");
+        mus_unload();
         g_win = 0; g_nsub = 0;
         looks_unload();
         ed.active = 0; ed.viewer = 0;
@@ -4261,6 +4654,20 @@ __declspec(dllexport) int __cdecl RE_Init(void)
     pGetLocalTime = (GetLocalTimeFn)gpa(k32, "GetLocalTime");
     pIsBadReadPtr = (IsBadReadPtrFn)gpa(k32, "IsBadReadPtr");
     pVirtualFree = (VirtualFreeFn)gpa(k32, "VirtualFree");
+    pCreateThread = (CreateThreadFn)gpa(k32, "CreateThread");
+    pSleep = (SleepFn)gpa(k32, "Sleep");
+    {   /* MUSIC track output: winmm (the game imports it) */
+        void *wm = gmh("winmm.dll");
+        if (wm) {
+            pwoOpen = (WoOpenFn)gpa(wm, "waveOutOpen");
+            pwoPrepare = (WoHdrFn)gpa(wm, "waveOutPrepareHeader");
+            pwoUnprepare = (WoHdrFn)gpa(wm, "waveOutUnprepareHeader");
+            pwoWrite = (WoHdrFn)gpa(wm, "waveOutWrite");
+            pwoReset = (WoFn)gpa(wm, "waveOutReset");
+            pwoClose = (WoFn)gpa(wm, "waveOutClose");
+            pwoGetPos = (WoPosFn)gpa(wm, "waveOutGetPosition");
+        }
+    }
     {
         SetUEFFn set = (SetUEFFn)gpa(k32, "SetUnhandledExceptionFilter");
         if (set) prev_filter = set(crash_filter);
@@ -4276,6 +4683,10 @@ __declspec(dllexport) int __cdecl RE_Init(void)
             while (n > 0 && ini[n - 1] != '\\' && ini[n - 1] != '/') n--;
             sput(ini + n, "CLEO\\ReplayEditor.ini");
             v = (int)gpi("Display", "FONT_SCALE", 60, ini);
+            {
+                int mv = (int)gpi("Music", "VOLUME", 80, ini);
+                g_mus_vol0 = mv < 0 ? 0 : mv > 100 ? 100 : mv;
+            }
             if (v < 40) v = 40;
             if (v > 150) v = 150;
             g_fs = (float)v / 100.0f;

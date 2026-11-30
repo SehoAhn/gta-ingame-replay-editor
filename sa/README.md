@@ -100,7 +100,7 @@ To watch the result, choose F6 → PLAY REPLAY and pick the `.prj` (trim, camera
 | | Shift+T | Change the target player: MAIN PLAYER → SUB 1 → … → SUB n (the sub replays loaded) |
 | | B / Shift+B | Interpolation to the next keyframe, forward / backward: SMOOTH → LINEAR → EASE IN → EASE OUT → EASE IN-OUT → CONSTANT SPEED → CUT (see below) |
 | | P | Preview from the start mark |
-| Tracks | ↑ / ↓ | Select the track to edit: CAMERA / WEATHER / TIME (/ SUB 1 … SUB 9 for the sub replays added) — K, Del, PgUp/PgDn and B apply to the selected track |
+| Tracks | ↑ / ↓ | Select the track to edit: CAMERA / WEATHER / TIME (/ MUSIC when music is set / SUB 1 … SUB 9 for the sub replays added) — K, Del, PgUp/PgDn and B apply to the selected track |
 | | N | Add a sub replay (up to 9): pick a `.rep` from the user folder; its track (SUB 1, SUB 2, …) appears and is selected |
 | | G | Clothes: pick a `.rep` from the user folder; the player of the current track wears that replay's player clothes (on a SUB n track: that sub's player, on the CAMERA / WEATHER / TIME tracks: the main player). The first player clothes in the file are used; a file without any shows a message. Saved in the project, also used by PLAY of the `.prj` |
 | | Shift+G | Clothes back to the recorded ones (the player of the current track) |
@@ -111,6 +111,12 @@ To watch the result, choose F6 → PLAY REPLAY and pick the `.prj` (trim, camera
 | SUB n track | K | Replace this sub replay with another `.rep` |
 | | [ / ] | Move the sub replay one frame earlier / later (Shift: 1 second) |
 | | Del (twice) | Remove this sub replay (the following ones move up: SUB 3 becomes SUB 2, …) |
+| Music | U | Add music: pick an `.mp3` from the user folder; the MUSIC track appears below TIME and the song starts at the current frame. With music already set: change the song (start and volume stay) |
+| | M | Music mute on / off (not saved) |
+| MUSIC track | K | Change the song |
+| | [ / ] | Move the music one frame earlier / later (Shift: 1 second) |
+| | , / . | Volume −/+ 10 % |
+| | Del (twice) | Remove the music (the MUSIC track disappears) |
 | Trim | I / O | Set the current frame as the start / end mark (Shift: clear) |
 | Save | F7 | Save: overwrite the project being edited (a new file if not saved yet) |
 | | F8 | Save As: new project `<source>.edit.<YYYYMONDD-HHMMSS>.prj` |
@@ -183,6 +189,20 @@ The status line of a SUB track lists its files in use (`LOOKS: ...`). Notes:
 - `player.bmp` and `particle.cfg` of the Vice City version do not exist in San Andreas.
 - `ReplayEditor.log` lists what was loaded (`looks SUBn: ...` lines).
 
+### Music (MUSIC track)
+
+- <kbd>U</kbd> adds one `.mp3` from the user folder (where the `.rep` / `.prj` files are) as the project's music. Only one song per project.
+- The song plays with the replay in the editor at speed 1×; it is silent at other speeds, while paused, while the file list is open
+  and while the game is paused. It follows seeking and keeps in time with the replay (re-synced when it is more than 0.08 s off).
+- The MUSIC lane shows the song (green) from its start; before the start and after the end of the song there is no music.
+- The project saves only the file name, the start and the volume — not the mp3 data. Keep the `.mp3` in the user folder:
+  if it is missing when the project is opened, `MUSIC FILE NOT FOUND` is shown and the MUSIC track stays (saving keeps it).
+- F6 → PLAY REPLAY of a `.prj` does not play the music (editor only).
+- The song is decoded into memory when it is added / the project is opened (a short pause; about 10 MB per minute, up to 10 minutes).
+  MPEG-1/2 layer III, any bit rate (also VBR), mono or stereo. The sound goes to the Windows default device (waveOut), apart
+  from the game's own audio, so the game's sound volume does not change it.
+- The mp3 decoder is minimp3 (public domain, CC0, github.com/lieff/minimp3).
+
 ### Keyframe types
 
 - **FREE**: exactly the shot position and direction. Catmull-Rom interpolation between keyframes.
@@ -238,6 +258,9 @@ FONT_SCALE=60              ; editor text size in % (100 = original size, 90/80/7
 MENU=F6                    ; open / close the menu, exit the editor
 SAVE=F7                    ; save the project being edited
 SAVE_AS=F8                 ; save as a new project file
+
+[Music]
+VOLUME=80                  ; volume of newly added music in % (0–100); changed per project with , / . on the MUSIC track
 ```
 
 The three keys must all be different. If the same key is set twice, pressing the menu key

@@ -84,6 +84,18 @@ for n, a in (("LookAround", 0x61E970), ("Display", 0x620BE0),
              ("SetDirDocs", 0x48E020), ("SetDir", 0x48E030), ("OpenWrite", 0x48DF70),
              ("FileWrite", 0x48DF30), ("FileClose", 0x48DEA0)):
     stub(n, a)
+ALLOCS = []             # VirtualAlloc: (address, size)
+WO = {}                 # fake waveOut: one device, plays in real (fake) time
+def wo_update():
+    WO["played"] = min(WO.get("written", 0), (state.get("ms", 1000) - WO.get("base_ms", 0)) * WO.get("hz", 44100) // 1000)
+    keep = []
+    for h, end in WO.get("q", []):
+        if end <= WO["played"]: wr32(h + 16, (rd32(h + 16) | 1) & ~0x10)
+        else: keep.append((h, end))
+    WO["q"] = keep
+for n in ("waveOutOpen", "waveOutPrepareHeader", "waveOutUnprepareHeader", "waveOutWrite", "waveOutReset",
+          "waveOutClose", "waveOutGetPosition"):
+    stub(n)
 for n in ("ReadFile", "CloseHandle", "VirtualAlloc", "FindFirstFileA", "FindNextFileA", "FindClose",
           "FileTimeToLocalFileTime", "FileTimeToSystemTime", "GetFileSize", "DeleteFileA", "GetModuleFileNameA", "GetPrivateProfileIntA", "GetLocalTime", "GetPrivateProfileStringA", "VirtualFree",
           "MoveFileA", "GetKeyState"):
@@ -288,7 +300,8 @@ def on_code(u, addr, size, _):
         v = (val if val is not None else read_cstr(arg(2))).encode("latin-1")[:arg(4) - 1]
         uc.mem_write(arg(3), v + b"\0"); ret, pop = len(v), 24
     elif name == "GetPrivateProfileIntA":
-        state["ini_path"] = read_cstr(arg(3)); ret, pop = state.get("ini_font", arg(2)), 16
+        state["ini_path"] = read_cstr(arg(3)); pop = 16
+        ret = state.get("ini_font", arg(2)) if read_cstr(arg(1)) == "FONT_SCALE" else arg(2)
     elif name == "SetScale":
         state["scales"].append(struct.unpack("<f", bytes(uc.mem_read(esp + 4, 4)))[0])
     elif name == "DeleteFileA":
@@ -314,6 +327,7 @@ def on_code(u, addr, size, _):
     elif name == "GetKeyState": ret, pop = 0, 4             # Caps Lock off
     elif name == "VirtualAlloc":
         ret = fsstate.setdefault("arena", 0x01000000); fsstate["arena"] += (arg(1) + 0xFFFF) & ~0xFFFF; pop = 16
+        ALLOCS.append((ret, arg(1)))
     elif name == "SetDirDocs": fsstate["cwd"] = "docs"
     elif name == "SetDir": fsstate["cwd"] = "root" if read_cstr(arg(0)) == "" else read_cstr(arg(0))
     elif name == "OpenWrite":
@@ -339,6 +353,23 @@ def on_code(u, addr, size, _):
     elif name == "StreamAll": state["streams"] += 1
     elif name == "Finish": wr8(MODE, 0)
     elif name == "GetPad": ret = pad_area
+    elif name == "waveOutOpen":
+        f = bytes(uc.mem_read(arg(2), 18)); fmt = struct.unpack("<HHIIHHH", f)
+        WO.update(open=1, fmt=fmt, hz=fmt[2], q=[], written=0, base_ms=state.get("ms", 1000), blocks=[])
+        WO["opens"] = WO.get("opens", 0) + 1; wr32(arg(0), 0x7700); ret, pop = 0, 24
+    elif name in ("waveOutPrepareHeader", "waveOutUnprepareHeader"):
+        h = arg(1); fl = rd32(h + 16); wr32(h + 16, (fl | 2) if name == "waveOutPrepareHeader" else (fl & ~2)); ret, pop = 0, 12
+    elif name == "waveOutWrite":
+        h = arg(1); ln = rd32(h + 4); data = bytes(uc.mem_read(rd32(h), ln)); wo_update()
+        WO["q"].append((h, WO["written"] + ln // 4)); WO["written"] += ln // 4
+        WO["blocks"].append((state.get("ms", 1000), WO.get("resets", 0), data)); WO["blocks"] = WO["blocks"][-40:]
+        wr32(h + 16, (rd32(h + 16) & ~1) | 0x10); WO["writes"] = WO.get("writes", 0) + 1; ret, pop = 0, 12
+    elif name == "waveOutReset":
+        for h, _ in WO.get("q", []): wr32(h + 16, (rd32(h + 16) | 1) & ~0x10)
+        WO.update(q=[], written=0, base_ms=state.get("ms", 1000)); WO["resets"] = WO.get("resets", 0) + 1; ret, pop = 0, 4
+    elif name == "waveOutClose": WO["open"] = 0; ret, pop = 0, 4
+    elif name == "waveOutGetPosition":
+        wo_update(); wr32(arg(1), 2); wr32(arg(1) + 4, WO["played"]); ret, pop = 0, 12
     elif name == "PrintString":
         t = read_cstr(arg(2), True); state["raw"].append(t)
         state["text"].append(re.sub(r"\bF(1[0-2]|[4-9])\b", lambda m: KEYBACK.get(m.group(0), m.group(0)), t) if KEYBACK else t)
@@ -389,7 +420,7 @@ def shown():
     return int(s.split("FRAME ")[1].split(" /")[0]) - 1 if s else None
 
 def list_names():
-    return [t for t in state["text"] if t.lower().endswith((".rep", ".prj")) and not t.startswith("PROJECT")]
+    return [t for t in state["text"] if t.lower().endswith((".rep", ".prj", ".mp3")) and not t.startswith("PROJECT")]
 
 def open_from_menu(mode, name):
     """F6 -> OPEN (mode 0) / PLAY (mode 1) -> file list -> name -> Enter"""
@@ -849,9 +880,10 @@ check(("docs", P1) in FS, P1 + " written in the user folder")
 src_bytes = bytes(FS[("docs", "replay.rep")])
 pj = bytes(FS[("docs", P1)])
 ENV = 4 + 8 * 2 + 4 + 8 * 2          # weather keys (2) + time keys (2), 8 bytes each
-check(struct.unpack_from("<I", pj, 4)[0] == 5 and len(pj) == 292 + 48 * 2 + ENV + 4 + len(src_bytes) + 4
-      and pj[292 + 96 + ENV + 4:-4] == src_bytes and pj[-4:] == bytes(4),
-      "project v5: keys + weather/time keys + the source replay byte for byte + no sub (%d bytes)" % len(pj))
+MUS_TAIL = 272                       # v6: music (u32 on, name 260, start, volume)
+check(struct.unpack_from("<I", pj, 4)[0] == 6 and len(pj) == 292 + 48 * 2 + ENV + 4 + len(src_bytes) + 4 + MUS_TAIL
+      and pj[292 + 96 + ENV + 4:-4 - MUS_TAIL] == src_bytes and pj[-4 - MUS_TAIL:-MUS_TAIL] == bytes(4) and pj[-MUS_TAIL:] == bytes(MUS_TAIL),
+      "project v6: keys + weather/time keys + the source replay byte for byte + no sub (%d bytes)" % len(pj))
 PRJ_IN, PRJ_OUT = struct.unpack_from("<ii", pj, 20)
 KEY_T = [struct.unpack_from("<i", pj, 292 + 48 * k)[0] for k in range(2)]
 check(25 * 33 <= PRJ_IN <= 35 * 33 and 0 <= KEY_T[0] < KEY_T[1] and PRJ_OUT > PRJ_IN,
@@ -922,7 +954,7 @@ check("replay.rep" not in names and rd8(MODE) == 1 and toast_with("PROJECT LOADE
 frame([0x24]); frame()
 check(shown() == 30 and "KEYFRAMES 2" in hudline("START"), "keyframes and start mark restored without the .rep")
 frame([0x76]); frame()
-check(bytes(FS[("docs", newest_prj())])[292 + 96 + ENV + 4:-4] == src_bytes, "saving again keeps the embedded replay")
+check(bytes(FS[("docs", newest_prj())])[292 + 96 + ENV + 4:-4 - MUS_TAIL] == src_bytes, "saving again keeps the embedded replay")
 exit_ed()
 open_from_menu(1, P2)
 nplay = 0
@@ -1125,7 +1157,7 @@ check(shown() == 0 and "NO MAIN HERE" in (status_line() or "") or "CAM KEYFRAMES
 nsub_files = len([k for k in FS if k[1].endswith(".prj")])
 frame([0x77]); frame()
 SUBP = newest_prj()
-pj5 = bytes(FS[("docs", SUBP)])
+pj5 = bytes(FS[("docs", SUBP)])[:-MUS_TAIL]
 tail_name = pj5[-(4 + 260 + 4 + 4 + len(bytes(FS[("docs", "old.rep")]))):]
 nsub = struct.unpack_from("<I", tail_name, 0)[0]
 nm = tail_name[4:264].split(b"\0")[0]
@@ -1201,7 +1233,7 @@ frs = slot_frames()
 check(not merged_ok(frs) and len(players(frs)) >= 4, "multi: four players %s" % players(frs))
 frame([0x77]); frame()
 MP = newest_prj()
-nb = bytes(FS[("docs", MP)])
+nb = bytes(FS[("docs", MP)])[:-MUS_TAIL]
 src_len = len(FS[("docs", "old.rep")])
 check(nb[-(3 * (268 + src_len) + 4):][:4] == struct.pack("<I", 3), "multi: F8 saves 3 subs in the project")
 exit_ed()
@@ -1398,6 +1430,168 @@ frame([0x75]); frame(); frame([0x0D]); frame()
 check(not findline(), "the find is cleared when the list opens again")
 frame([0x75]); frame()
 for _ in range(10): frame()
+
+# ---------------- MUSIC track (U / K / DEL / [ ] / , . / M, project v7) --------------
+if "find_pick" not in globals():
+    def find_pick(name):                                   # in a list: F, type, Enter, then the entry
+        frame([ord('F')]); frame(); typ(name); frame([0x0D]); frame()
+        pick_rep(name)
+    def open_found(name):
+        frame([0x75]); frame(); frame([0x0D]); frame(); find_pick(name)
+def mp3_frames(n, mono=False, hz48=False):                 # silent MPEG-1 layer III frames, 128 kbit/s
+    fr = bytes([0xFF, 0xFB, 0x94 if hz48 else 0x90, 0xC0 if mono else 0x00])
+    return (fr + bytes((384 if hz48 else 417) - 4)) * n
+SONG_N = 600 * 1152                                        # 15.67 s at 44.1 kHz
+for nm, data in (("song.mp3", b"ID3\x03\x00\x00\x00\x00\x01\x00" + bytes(128) + mp3_frames(600)),
+                 ("mono48.mp3", mp3_frames(60, mono=True, hz48=True)), ("bad.mp3", b"not an mp3 file " * 40)):
+    FS[("docs", nm)] = bytearray(data); touch(("docs", nm))
+def labels():
+    return [t for t in state["text"] if t in ("CAMERA", "WEATHER", "TIME", "MUSIC") or t.startswith("SUB ") and len(t) == 5]
+def mus_line():
+    return next((t for t in state["text"] if t.startswith("START ") and "MUSIC: " in t), "")
+def pcm_alloc(n):                                          # the PCM buffer of a song of n stereo frames
+    return [a for a, sz in ALLOCS if sz == n * 4][-1]
+def pattern(addr, n):                                      # L = index & 0x7FFF, R = index >> 15: blocks show where they start
+    uc.mem_write(addr, b"".join(struct.pack("<hh", i & 0x7FFF, i >> 15) for i in range(n)))
+def first_block(after_resets):
+    b = [d for ms, r, d in WO.get("blocks", []) if r == after_resets]
+    if not b: return None
+    l, r = struct.unpack_from("<hh", b[0], 0)
+    return (r << 15) | l, b[0]
+def stime():                                               # status line time of the shown frame (ms)
+    t = status_line().split()[1]; m, s = t.split(":"); return int(m) * 60000 + int(float(s) * 1000)
+for _ in range(10): frame()
+open_from_menu(0, "replay.rep")
+frame([ord('N')]); frame(); pick_rep("old.rep")
+check(toast_with("SUB 1 ADDED") and labels() == ["CAMERA", "WEATHER", "TIME", "SUB 1"], "music test: editor with SUB 1, no MUSIC track %s" % labels())
+frame([ord('M')]); frame()
+check(toast_with("NO MUSIC - U: ADD AN .mp3"), "M without music: message only")
+frame([ord('U')]); frame()
+check(any(t == "ADD MUSIC - SELECT AN .mp3 FILE" for t in state["text"]) and sorted(n for n in list_names() if " " not in n) == ["bad.mp3", "mono48.mp3", "song.mp3"],
+      "U: the .mp3 files of the user folder %s" % list_names())
+pick_rep("bad.mp3")
+check(toast_with("NOT A PLAYABLE .mp3: bad.mp3") and "MUSIC" not in labels(), "not an mp3: message, no MUSIC track")
+for _ in range(20): frame([0x27]); frame()
+f_add, t_add = shown(), stime()
+frame([ord('U')]); frame(); pick_rep("song.mp3")
+ml = mus_line()
+check(toast_with("MUSIC ADDED - song.mp3") and labels() == ["CAMERA", "WEATHER", "TIME", "MUSIC", "SUB 1"]
+      and "LENGTH 00:15.67" in ml and "VOLUME 80%" in ml and "START +" in ml,
+      "song.mp3 (ID3 tag, 600 frames): MUSIC track after TIME, 15.67 s, volume 80%%: %s %s" % (labels(), ml))
+PCM = pcm_alloc(SONG_N); pattern(PCM, SONG_N)
+frame([0xBE]); frame(); frame([0xBE]); frame()
+check("VOLUME 100%" in mus_line() and toast_with("MUSIC VOLUME 100%"), ". twice: volume 100%")
+r0 = WO.get("resets", 0)
+frame([0x20])
+for _ in range(15): frame()
+fb = first_block(WO.get("resets", 0)) if WO.get("open") else None
+check(WO.get("fmt") == (1, 2, 44100, 176400, 4, 16, 0) and fb is not None and fb[0] < 44100 * 0.06,
+      "Space: waveOut 44.1 kHz stereo 16-bit, the song from its start (frame %s)" % (fb[0] if fb else None))
+frame([0x20]); frame()
+nw = WO.get("writes", 0); frame(); frame()
+check(WO.get("writes", 0) == nw and WO.get("resets", 0) > r0, "Space (pause): the music stops")
+t1 = stime()
+for _ in range(2): frame([0x10, 0x27]); frame([0x10])
+t2 = stime()
+frame([0x20]); frame(); frame()
+fb = first_block(WO.get("resets", 0))
+exp = (t2 - t_add) * 44.1
+check(fb is not None and abs(fb[0] - exp) < 44.1 * 80, "seek + play: the song from the time on screen (%s, expected %d)" % (fb[0] if fb else None, exp))
+for _ in range(30): frame()
+fbn = first_block(WO.get("resets", 0))                   # the last (re)start of the music
+mus_off = ((WO.get("played", 0) + (fbn[0] if fbn else 0)) / 44.1 - (stime() - t_add)) if fbn else 1e9
+check(abs(mus_off) < 250, "playing on: the music stays with the replay (%.0f ms off)" % mus_off)
+frame([0x32]); frame(); nw = WO.get("writes", 0); frame(); frame()
+check(WO.get("writes", 0) == nw, "speed x0.5: the music stops")
+frame([0x33]); frame(); frame()
+check(WO.get("writes", 0) > nw, "speed x1 again: the music plays")
+frame([ord('M')]); frame(); frame(); frame(); frame(); frame(); frame(); frame(); frame()
+blk = WO["blocks"][-1][2]
+check(blk == bytes(len(blk)) and "MUTED" in status_line() and toast_with("MUSIC MUTED"), "M: muted (silent blocks, MUTED on the status line)")
+frame([ord('M')]); frame()
+frame([0xBC]); frame()
+for _ in range(8): frame()
+blk = WO["blocks"][-1][2]
+ls = [struct.unpack_from("<h", blk, 4 * i)[0] for i in range(50)]
+check(toast_with("MUSIC VOLUME 90%") and ls[0] != 0 and all(abs((ls[i] - ls[0]) - i * 230 / 256) <= 1.5 for i in range(1, 50)),
+      "M again + , : sound back at 90%% (samples x 230 / 256)")
+frame([0x20]); frame()
+off_before = mus_line()
+frame([0xDB]); frame()
+check(toast_with("MUSIC START") and mus_line() != off_before, "[ moves the music start: %s" % toast_with("MUSIC START"))
+frame([0x28]); frame()
+check(labels() and status_line() and not mus_line(), "Down: SUB 1 track after MUSIC")
+frame([0x26]); frame()
+frame([0x77]); frame()
+MP7 = newest_prj(); raw7 = bytes(FS[("docs", MP7)])
+tail = raw7[-272:]
+on7, nm7, off7, vol7 = struct.unpack_from("<I", tail, 0)[0], tail[4:264].split(b"\0")[0], struct.unpack_from("<i", tail, 264)[0], struct.unpack_from("<i", tail, 268)[0]
+check(struct.unpack_from("<I", raw7, 4)[0] == 6 and on7 == 1 and nm7 == b"song.mp3" and vol7 == 90 and b"\xff\xfb\x90\x00" not in raw7,
+      "F8: project v6 with the music name, start %d ms, volume %d%% - no mp3 data" % (off7, vol7))
+exit_ed()
+if status_line(): exit_ed()
+song = FS.pop(("docs", "song.mp3"))
+open_found(MP7)
+for _ in range(4):
+    if "MUSIC: " in (mus_line() or ""): break
+    frame([0x28]); frame()
+check(toast_with("MUSIC FILE NOT FOUND: song.mp3") and "MUSIC" in labels() and "FILE NOT LOADED" in mus_line(),
+      "project with a missing .mp3: message, MUSIC track kept (%s)" % mus_line())
+frame([0x20]); frame(); frame()
+nw = WO.get("writes", 0); frame(); frame()
+check(WO.get("writes", 0) == nw, "missing .mp3: no sound")
+frame([0x20]); frame()
+frame([0x77]); frame()
+tail = bytes(FS[("docs", newest_prj())])[-272:]
+check(struct.unpack_from("<I", tail, 0)[0] == 1 and tail[4:264].split(b"\0")[0] == b"song.mp3" and struct.unpack_from("<i", tail, 264)[0] == off7,
+      "saving again keeps the missing music's name and start")
+exit_ed()
+if status_line(): exit_ed()
+FS[("docs", "song.mp3")] = song
+opens = WO.get("opens", 0); nw = WO.get("writes", 0)
+frame([0x75]); frame(); frame([0x28]); frame(); frame([0x0D]); frame(); find_pick(MP7)
+for _ in range(30): frame()
+check(rd8(MODE) == 1 and WO.get("writes", 0) == nw, "F6 PLAY of the .prj: no music")
+frame([0x75]); frame()
+for _ in range(5): frame()
+open_found(MP7)
+for _ in range(4):
+    if "MUSIC: " in (mus_line() or ""): break
+    frame([0x28]); frame()
+check("LENGTH 00:15.67" in mus_line() and "VOLUME 90%" in mus_line(), "reopened in the editor: the music again (%s)" % mus_line())
+frame([ord('K')]); frame()
+check(any(t == "CHANGE MUSIC - SELECT AN .mp3 FILE" for t in state["text"]), "K on the MUSIC track: the .mp3 list")
+pick_rep("mono48.mp3")
+check(toast_with("MUSIC CHANGED - mono48.mp3") and "VOLUME 90%" in mus_line() and "LENGTH 00:01.44" in mus_line(),
+      "mono 48 kHz song: changed, volume kept (%s)" % mus_line())
+PCM2 = pcm_alloc(60 * 1152)
+frame([0x24]); frame()
+frame([0x20])
+for _ in range(10): frame()
+fb = WO["blocks"][-1][2]
+check(WO.get("fmt") == (1, 2, 48000, 192000, 4, 16, 0) and all(fb[4 * i:4 * i + 2] == fb[4 * i + 2:4 * i + 4] for i in range(200)),
+      "mono 48 kHz: output 48 kHz, both channels the same")
+frame([0x20]); frame()
+for vec in [v for v in (os.environ.get("EMU_MP3VEC") or "").split(";") if v]:   # optional: real mp3 + reference .pcm
+    data = open(vec, "rb").read(); ref = open(vec[:-4] + ".pcm", "rb").read()
+    FS[("docs", "vec.mp3")] = bytearray(data); touch(("docs", "vec.mp3"))
+    frame([ord('K')]); frame(); pick_rep("vec.mp3")
+    a, sz = ALLOCS[-1]; got = bytes(uc.mem_read(a, sz))
+    rs = struct.unpack("<%dh" % (len(ref) // 2), ref); gs = struct.unpack("<%dh" % (sz // 2), got)
+    ch = 2 if len(gs) == len(rs) else 1
+    gl = gs if ch == 2 else gs[0::2]
+    n = min(len(gl), len(rs)); md = max(abs(gl[i] - rs[i]) for i in range(n)) if n else -1
+    extra = len(gl) - len(rs)                              # the reference may end up to one frame earlier
+    check(n == len(rs) and md <= 1 and 0 <= extra <= 1152 * ch,
+          "decoder vs reference %s: %d samples (ref %d), max diff %d" % (os.path.basename(vec), len(gl), len(rs), md))
+    FS.pop(("docs", "vec.mp3"))
+frame([0x2E]); frame()
+check(toast_with("DEL AGAIN: REMOVE THE MUSIC") and "MUSIC" in labels(), "DEL once: asks again")
+frame([0x2E]); frame()
+check(toast_with("MUSIC REMOVED") and labels() == ["CAMERA", "WEATHER", "TIME", "SUB 1"], "DEL again: MUSIC track gone %s" % labels())
+exit_ed()
+if status_line(): exit_ed()
+for k in [k for k in FS if k[0] == "docs" and k[1].endswith(".mp3")]: FS.pop(k)
 
 # ---------------- game exit with the editor open ---------------------------------
 for _ in range(10): frame()

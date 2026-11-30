@@ -68,6 +68,13 @@ MENU=F6
 SAVE=F7
 SAVE_AS=F8
 """
+INI_MUSIC = """\
+[Music]
+; volume of music added in the editor (U), in percent 0 - 100 (default 80).
+; The volume can be changed in the editor on the MUSIC track (, and .) and is
+; saved with the project.
+VOLUME=80
+"""
 
 
 def build_script():
@@ -134,8 +141,15 @@ def build_native():
     run = lambda args: subprocess.run(args, check=True, cwd=obj_dir)
     run([os.path.join(MSVC, "cl.exe"), "/nologo", "/c", "/O1", "/GS-", "/Zl", "/Oi-", "/W3",
          "/Gs1000000", "/fp:precise", "/Fo" + obj, src])
+    # the MUSIC track's mp3 decoder (minimp3): MSVC's own headers for the SSE
+    # intrinsics, shim/ for the C library headers (no Windows SDK / CRT)
+    mp3_obj = os.path.join(obj_dir, "mp3dec.obj")
+    msvc_inc = os.path.normpath(os.path.join(MSVC, "..", "..", "..", "include"))
+    run([os.path.join(MSVC, "cl.exe"), "/nologo", "/c", "/O2", "/GS-", "/Zl", "/W3", "/Gs1000000",
+         "/fp:precise", "/I" + os.path.join(HERE, "native", "shim"), "/I" + msvc_inc,
+         "/Fo" + mp3_obj, os.path.join(HERE, "native", "mp3dec.c")])
     run([os.path.join(MSVC, "link.exe"), "/nologo", "/DLL", "/NODEFAULTLIB", "/SAFESEH:NO",
-         "/ENTRY:_DllMainCRTStartup", "/MACHINE:X86", "/OUT:" + built, obj])
+         "/ENTRY:_DllMainCRTStartup", "/MACHINE:X86", "/OUT:" + built, obj, mp3_obj])
     print("ReplayEditor.dll %d bytes" % os.path.getsize(built))
     return built
 
@@ -158,10 +172,10 @@ def install(out_cleo, built, data, fresh_ini):
     ini = os.path.join(out_cleo, "ReplayEditor.ini")
     if fresh_ini or not os.path.exists(ini):
         with open(ini, "w", newline="\r\n") as fh:
-            fh.write(INI_TEXT + "\n" + INI_DISPLAY + "\n" + INI_KEYS)
+            fh.write(INI_TEXT + "\n" + INI_DISPLAY + "\n" + INI_KEYS + "\n" + INI_MUSIC)
     else:                                                               # older INI: add new sections
         old = open(ini, encoding="latin-1").read()
-        for name, sec in (("[Display]", INI_DISPLAY), ("[Keys]", INI_KEYS)):
+        for name, sec in (("[Display]", INI_DISPLAY), ("[Keys]", INI_KEYS), ("[Music]", INI_MUSIC)):
             if name not in old:
                 with open(ini, "a", newline="\r\n") as fh:
                     fh.write("\n" + sec)
