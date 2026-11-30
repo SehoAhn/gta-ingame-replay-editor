@@ -86,6 +86,8 @@ for n, a in (("LookAround", 0x45D760), ("Display", 0x45C210),
              ("SetDirDocs", 0x538860), ("SetDir", 0x5387D0), ("OpenWrite", 0x538910),
              ("FileWrite", 0x538970), ("FileClose", 0x5389D0)):
     stub(n, a)
+STRW = 0x00211F00      # CFont::GetStringWidth stub: the hook stores the width, the code loads it
+stub("StrWidth", 0x71A0E0); uc.mem_write(0x71A0E0, bytes([0x90, 0xD9, 0x05]) + struct.pack("<I", STRW) + bytes([0xC3]))
 for n in ("ReadFile", "CloseHandle", "VirtualAlloc", "FindFirstFileA", "FindNextFileA", "FindClose",
           "FileTimeToLocalFileTime", "FileTimeToSystemTime", "GetFileSize", "DeleteFileA", "GetModuleFileNameA", "GetPrivateProfileIntA", "GetLocalTime", "GetPrivateProfileStringA", "VirtualFree",
           "MoveFileA", "GetKeyState", "GetModuleHandleExA"):
@@ -342,7 +344,7 @@ def on_code(u, addr, size, _):
         state["ini_path"] = read_cstr(arg(3)); pop = 16
         ret = SMOOTH if read_cstr(arg(1)) == "SMOOTH" else state.get("ini_font", arg(2))
     elif name == "SetScale":
-        state["scales"].append(struct.unpack("<f", bytes(uc.mem_read(esp + 4, 4)))[0])
+        state["scales"].append(struct.unpack("<f", bytes(uc.mem_read(esp + 4, 4)))[0]); state["fsx"] = state["scales"][-1]
     elif name == "DeleteFileA":
         k = (fsstate["cwd"], read_cstr(arg(0))); ret = 1 if FS.pop(k, None) is not None else 0; pop = 4
     elif name == "GetLocalTime":
@@ -422,8 +424,15 @@ def on_code(u, addr, size, _):
     elif name == "StreamAll": state["streams"] += 1
     elif name == "Finish": wr8(MODE, 0)
     elif name == "GetPad": ret = pad_area
+    elif name == "StrWidth":     # fake metric: 10 units per letter at the current scale
+        t = read_cstr(arg(0)); uc.mem_write(STRW, struct.pack("<f", 10.0 * len(t) * state.get("fsx", 1.0)))
+        state.setdefault("widths", []).append(t)
+    elif name == "DrawRect":
+        rc = struct.unpack("<4f", bytes(uc.mem_read(arg(0), 16))); col = bytes(uc.mem_read(arg(1), 4))
+        state.setdefault("rects", []).append((rc, col))
     elif name == "PrintString":
         t = read_cstr(arg(2)); state["raw"].append(t)
+        state.setdefault("prints", []).append((struct.unpack("<f", struct.pack("<I", arg(0)))[0], t, len(state.get("rects", [])), state.get("fsx", 1.0)))
         state["text"].append(re.sub(r"\bF(1[0-2]|[4-9])\b", lambda m: KEYBACK.get(m.group(0), m.group(0)), t) if KEYBACK else t)
     u.reg_write(UC_X86_REG_EAX, ret)
     if pop:   # stdcall: emulate 'ret pop'
@@ -449,7 +458,7 @@ def frame(press=()):
     state["ms"] = state.get("ms", 1000) + 33
     keys.clear(); keys.update(KEYMAP.get(k, k) for k in press)
     state["text"] = []; state["raw"] = []
-    state["scales"] = []
+    state["scales"] = []; state["rects"] = []; state["prints"] = []; state["widths"] = []
     call(0x53C090, 0x53C095)
     call(0x53C0F6, 0x53C0FB)
     state["stdcam"] = uc.reg_read(UC_X86_REG_EAX) & 0xFF
@@ -749,10 +758,30 @@ check(not any(t.startswith("PLAYBACK") for t in state["text"]) and "H SHOW HELP"
 frame([ord('H')]); frame()
 check(any(t.startswith("PLAYBACK") for t in state["text"]), "H shows help")
 check(not any("WORK ON IT" in t or "IS KEPT" in t for t in state["text"]) and any(t.startswith("TRACKS") for t in state["text"])
-      and any(t.startswith("SAVE") and "F7: SAVE PROJECT:  " in t and t.endswith(".edit.[DATE-TIME].prj") for t in state["text"])
-      and any("F8: SAVE AS NEW PROJECT:  replay.edit.[DATE-TIME].prj" in t for t in state["text"])
+      and any(t.startswith("SAVE") and "F7: SAVE PROJECT:  " in t and t.endswith(".edit. DATE-TIME .prj") for t in state["text"])
+      and any("F8: SAVE AS NEW PROJECT:  replay.edit. DATE-TIME .prj" in t for t in state["text"])
       and not any("<" in t or ">" in t for t in state["text"]),
       "help: shortened TRACKS lines, SAVE = F7: SAVE PROJECT -> <base>.edit.<DATE-TIME>.prj")
+def glyph_boxes(prefix):
+    """printed lines starting with prefix: [(x, text, boxes drawn after it)]"""
+    out = []
+    for k, (px, t, r0, _) in enumerate(state["prints"]):
+        if not t.startswith(prefix): continue
+        r1 = state["prints"][k + 1][2] if k + 1 < len(state["prints"]) else len(state["rects"])
+        out.append((px, t, state["rects"][r0:r1], state["prints"][k][3]))
+    return out
+gb = glyph_boxes("KEYFRAMES")
+ok = len(gb) == 1
+if ok:
+    px, t, rs, fsx = gb[0]; i0 = t.index("D    ") + 5
+    lefts = set(round(r[0][0], 2) for r in rs)
+    exp = [round(px + 10.0 * i0 * fsx + 2.0 * fsx, 2), round(px + 10.0 * (i0 + 4) * fsx + 4.0 * fsx, 2), round(px + 10.0 * (i0 + 4) * fsx + 8.5 * fsx, 2)]
+    ok = ("[" not in t and "]" not in t and len(rs) == 6 and all(c == bytes((225, 225, 225, 255)) for _, c in rs)
+          and all(e in lefts for e in exp) and t[:i0] in state["widths"] and t[:i0 + 4] in state["widths"])
+check(ok, "help '[ / ]': printed as spaces, 3 + 3 boxes in the text colour at the measured places %s" % ([(r[0][0], r[0][1]) for r in gb[0][2]] if gb else None))
+gb = [g for g in glyph_boxes("") if "DATE-TIME" in g[1]]
+check(len(gb) == 2 and all(len(g[2]) == 6 for g in gb), "help F7 / F8 lines: [DATE-TIME] -> 2 brackets drawn each %s" % [len(g[2]) for g in gb])
+check(glyph_boxes("PLAYBACK") and not glyph_boxes("PLAYBACK")[0][2], "a line without missing letters draws no boxes")
 frame([ord('H')]); frame()
 check(not any(t.startswith("PLAYBACK") for t in state["text"]), "H hides it again")
 frame([0x09]); frame()
@@ -1681,7 +1710,8 @@ frame([ord('R')]); frame()
 check("RENAME FILE" in state["text"] and "NEW NAME: ren-test_.rep" in state["text"], "R opens the rename box with the name")
 for _ in range(4): frame([0x08]); frame()
 typ("done"); frame([0x0D]); frame()
-check(("docs", "ren-done.rep") in FS and ("docs", "ren-test.rep") not in FS and "RENAMED ren-test.rep -> ren-done.rep" in state["text"]
+check(("docs", "ren-done.rep") in FS and ("docs", "ren-test.rep") not in FS and "RENAMED ren-test.rep -  ren-done.rep" in state["text"]
+      and [len(g[2]) for g in glyph_boxes("RENAMED")] == [9]
       and "RENAME FILE" not in state["text"] and fsstate["cwd"] == "root", "Enter renames the file (extension kept)")
 check('NO FILES MATCH "REN-T"' in state["text"], "the renamed file no longer matches the find")
 frame([0x08]); frame()

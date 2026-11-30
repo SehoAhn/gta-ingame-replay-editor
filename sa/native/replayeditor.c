@@ -104,6 +104,7 @@ typedef void (__cdecl *I1Fn)(int);
 typedef void (__cdecl *I2Fn)(int, int);
 typedef void (__cdecl *U32Fn)(u32);
 typedef void (__cdecl *PrintFn)(float, float, const char *);
+typedef float (__cdecl *StrWFn)(const char *, int, int);
 typedef void (__cdecl *RectFn)(const float *, const u8 *);
 typedef int (__cdecl *OpenWFn)(const char *);
 typedef int (__cdecl *FWriteFn)(int, const void *, int);
@@ -122,6 +123,7 @@ typedef char (__cdecl *InterpFn)(void *, float, u32 *);
 #define Font_SetOrientation ((I1Fn)0x719610)  /* 0 centre, 1 left, 2 right */
 #define Font_PrintString   ((PrintFn)0x71A700)
 #define Font_Render        ((vfn)0x719840)     /* CFont::RenderFontBuffer: draw what was printed now */
+#define Font_StringWidth   ((StrWFn)0x71A0E0)  /* CFont::GetStringWidth(s, full, script): current scale */
 #define Sprite2d_DrawRect  ((RectFn)0x727B60)
 
 /* ----------------------------------------------------------------- win32 */
@@ -4109,19 +4111,50 @@ static void rect(float x0, float y0, float x1, float y1, u8 r, u8 g, u8 b, u8 a)
     Sprite2d_DrawRect(rc, col);
 }
 
+/* The font (font1 in modelsonts.txd) has no [ ] < > #: their cells hold
+   other glyphs (Korean letters in localised texts) and fonts.dat gives some
+   of them no width. They are printed as spaces and drawn with boxes in the
+   text colour, measured in texture pixels of a 32 x 40 letter cell (drawn
+   as 32 * x scale by 16 * y scale), like the capitals (rows 9 - 25). */
+static void glyph(char c, float x, float y, float ux, float uy, u8 r, u8 g, u8 b)
+{
+#define GB(a, t, c2, d) rect(x + (a) * ux, y + (t) * uy, x + (c2) * ux, y + (d) * uy, r, g, b, 255)
+    int i;
+    if (c == '[') { GB(2.0f, 6.0f, 6.5f, 29.0f); GB(2.0f, 6.0f, 11.0f, 9.5f); GB(2.0f, 25.5f, 11.0f, 29.0f); }
+    else if (c == ']') { GB(8.5f, 6.0f, 13.0f, 29.0f); GB(4.0f, 6.0f, 13.0f, 9.5f); GB(4.0f, 25.5f, 13.0f, 29.0f); }
+    else if (c == '#') {
+        GB(4.0f, 10.0f, 6.5f, 25.0f); GB(9.0f, 10.0f, 11.5f, 25.0f);
+        GB(1.0f, 13.0f, 14.5f, 15.5f); GB(1.0f, 19.5f, 14.5f, 22.0f);
+    } else for (i = 0; i < 9; i++) {         /* < >: a chevron of 9 steps */
+        float t = (float)i / 8.0f, d = t < 0.5f ? t * 2.0f : (1.0f - t) * 2.0f;
+        float px = c == '<' ? 11.0f - 8.0f * d : 3.0f + 8.0f * d, py = 10.0f + 15.0f * t;
+        GB(px - 2.0f, py - 2.0f, px + 2.0f, py + 2.0f);
+    }
+#undef GB
+}
+
 /* CFont buffers what is printed (CFont::DrawFonts draws it later); the
    buffer is rendered right away so text and boxes stack in drawing order.
    '~' starts a colour token in SA texts and a leading '*' is skipped by
    PrintString: both are replaced. */
 static void text(float x, float y, float scale, u8 r, u8 g, u8 b, const char *s)
 {
-    char w[200];
-    int i;
-    for (i = 0; s[i] && i < 199; i++) w[i] = s[i] == '~' ? '-' : s[i];
+    char w[200], c;
+    int i, n = 0, at[24];
+    float sx, sy;
+    for (i = 0; s[i] && i < 199; i++) {
+        c = s[i];
+        if (c == '[' || c == ']' || c == '<' || c == '>' || c == '#') {
+            if (n < 24) at[n++] = i;
+            c = ' ';
+        }
+        w[i] = c == '~' ? '-' : c;
+    }
     w[i] = 0;
     if (w[0] == '*') w[0] = ' ';
     scale *= K;
-    Font_SetScale(g_w / 640.0f * 0.5f * scale, g_h / 448.0f * 1.0f * scale);
+    sx = g_w / 640.0f * 0.5f * scale; sy = g_h / 448.0f * 1.0f * scale;
+    Font_SetScale(sx, sy);
     Font_SetOrientation(1);                        /* left */
     Font_SetJustify(0);
     Font_SetBackground(0, 0);
@@ -4133,6 +4166,15 @@ static void text(float x, float y, float scale, u8 r, u8 g, u8 b, const char *s)
     Font_SetFontStyle(1);
     Font_PrintString(x, y, w);
     Font_Render();
+    for (i = 0; i < n; i++) {
+        char pre[200];
+        int j;
+        float px;
+        for (j = 0; j < at[i]; j++) pre[j] = w[j];
+        pre[j] = 0;
+        px = j ? Font_StringWidth(pre, 1, 0) : 0.0f;
+        glyph(s[at[i]], x + px, y, sx, sy * 0.4f, r, g, b);
+    }
 }
 
 static const char *HELP[] = {
