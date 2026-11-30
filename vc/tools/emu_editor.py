@@ -209,9 +209,9 @@ def play_from_hd():
     state["loads"] = state.get("loads", []) + [name]
     if data is None:
         return
-    tmpf = os.path.join(tempfile.gettempdir(), "emu_load.rep")
+    tmpf = os.path.join(tempfile.gettempdir(), "emu_load_%d.rep" % os.getpid())   # parallel runs
     open(tmpf, "wb").write(bytes(data))
-    bufs = load(tmpf)
+    bufs = load(tmpf); os.remove(tmpf)
     loaded["bufs"], loaded["name"] = bufs, name
     for i in range(8):
         wr8(BUFSTATUS + i, 0)
@@ -379,8 +379,27 @@ def on_code(u, addr, size, _):
         u.reg_write(UC_X86_REG_ESP, esp + 4 + pop)
         u.reg_write(UC_X86_REG_EIP, r)
 
-uc.hook_add(UC_HOOK_CODE, on_code, begin=STUB_BASE, end=STUB_BASE + 0x1000)
-uc.hook_add(UC_HOOK_CODE, on_code, begin=0x400000, end=0x700000)
+# one hook per stub address: a hook over the whole game code called Python for
+# every instruction there (most of the run time)
+# font setters the tests never look at: their stub is a plain "ret", no hook
+NOHOOK = {"GetAsyncKeyState", "SetOrientation", "SetJustify", "SetBackground", "SetProportional", "SetDropShadow",
+          "SetEdge", "FontRender"}
+for _a in [a for a in stubs if stubs[a] not in NOHOOK]: uc.hook_add(UC_HOOK_CODE, on_code, begin=_a, end=_a)
+# GetAsyncKeyState runs as x86 code on a key table (it is called ~60 times a
+# game frame; a Python hook for each call was slow). The table is written
+# from `keys` before every emulation.
+KEYTAB, KEYFN = 0x00280100, 0x00280000
+uc.mem_write(KEYFN, bytes([0x8B, 0x44, 0x24, 0x04, 0x25, 0xFF, 0, 0, 0, 0x0F, 0xB7, 0x04, 0x45]) + struct.pack("<I", KEYTAB)
+             + bytes([0xC2, 0x04, 0x00]))           # mov eax,[esp+4]; and eax,0xFF; movzx eax,word [KEYTAB+eax*2]; ret 4
+uc.mem_write(names["GetAsyncKeyState"], bytes([0xE9]) + struct.pack("<i", KEYFN - (names["GetAsyncKeyState"] + 5)))
+_emu_start = uc.emu_start
+def _emu_keys(begin, until, *a, **k):
+    t = bytearray(512)
+    for vk in keys:
+        if 0 <= vk < 256: t[2 * vk + 1] = 0x80
+    uc.mem_write(KEYTAB, bytes(t))
+    return _emu_start(begin, until, *a, **k)
+uc.emu_start = _emu_keys
 STACK = 0x003F0000
 
 def call(addr, until):
