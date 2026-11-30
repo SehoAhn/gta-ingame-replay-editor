@@ -143,6 +143,7 @@ call_rel(0x748E6B, 0x53C900); uc.mem_write(0x53C900, b"\xC3")
 # PlayBackThisFrameInterpolation PED_HEADER: call DealWithNewPedPacket 0x45CEA0 (pkt, 0, 0) at 0x45FC60
 call_rel(0x45FC60, 0x45CEA0)
 stub("NewPed", 0x45CEA0)
+stub("RestoreClothes", 0x45C7D0); stub("RebuildPlayer", 0x5A82C0)
 # RW iterators copied from gta_sa.exe (self-contained loops)
 sys.path.insert(0, HERE)
 from sadis import Image as _SaImage  # noqa: E402
@@ -387,6 +388,8 @@ def on_code(u, addr, size, _):
         ret = 1 if end else 0
     elif name == "CamDerived": pop = 8                       # thiscall (bool, bool)
     elif name == "NewPed": state["newped"] = (arg(0), arg(1), arg(2))
+    elif name == "RestoreClothes": state.setdefault("dress", []).append(("desc", arg(0), bytes(uc.mem_read(arg(1), 120))))
+    elif name == "RebuildPlayer": state.setdefault("dress", []).append(("rebuild", arg(0), arg(1)))
     elif name == "AtomBody":                                 # what is drawn: the material's texture now
         state["drawn_tex"] = rd32(rd32(rd32(rd32(rd32(esp + 8) + 0x18) + 0x20)))   # [esp] esi, [esp+4] ret, [esp+8] atomic
     elif name == "EditMat":
@@ -1030,9 +1033,12 @@ check(("docs", P1) in FS, P1 + " written in the user folder")
 src_bytes = bytes(FS[("docs", "replay.rep")])
 pj = bytes(FS[("docs", P1)])
 ENV = 4 + 8 * 2 + 4 + 8 * 2          # weather keys (2) + time keys (2), 8 bytes each
-check(struct.unpack_from("<I", pj, 4)[0] == 5 and len(pj) == 292 + 48 * 2 + ENV + 4 + len(src_bytes) + 4
-      and pj[292 + 96 + ENV + 4:-4] == src_bytes and pj[-4:] == bytes(4),
-      "project v5: keys + weather/time keys + the source replay byte for byte + no sub (%d bytes)" % len(pj))
+def clo_tail(n): return 4 + 384 * n                     # v6: u32 n + n x (on, CLOTHES 120, name 260)
+CT1 = clo_tail(1)
+check(struct.unpack_from("<I", pj, 4)[0] == 6 and len(pj) == 292 + 48 * 2 + ENV + 4 + len(src_bytes) + 4 + CT1
+      and pj[292 + 96 + ENV + 4:-4 - CT1] == src_bytes and pj[-4 - CT1:-CT1] == bytes(4)
+      and pj[-CT1:] == struct.pack("<I", 1) + bytes(384),
+      "project v6: keys + weather/time keys + the source replay byte for byte + no sub (%d bytes)" % len(pj))
 PRJ_IN, PRJ_OUT = struct.unpack_from("<ii", pj, 20)
 KEY_T = [struct.unpack_from("<i", pj, 292 + 48 * k)[0] for k in range(2)]
 check(25 * 33 <= PRJ_IN <= 35 * 45 and 0 <= KEY_T[0] < KEY_T[1] and PRJ_OUT > PRJ_IN,
@@ -1105,7 +1111,7 @@ check("replay.rep" not in names and rd8(MODE) == 1 and toast_with("PROJECT LOADE
 frame([0x24]); frame()
 check(shown() == 30 and "KEYFRAMES 2" in hudline("START"), "keyframes and start mark restored without the .rep")
 frame([0x76]); frame()
-check(bytes(FS[("docs", newest_prj())])[292 + 96 + ENV + 4:-4] == src_bytes, "saving again keeps the embedded replay")
+check(bytes(FS[("docs", newest_prj())])[292 + 96 + ENV + 4:-4 - CT1] == src_bytes, "saving again keeps the embedded replay")
 exit_ed()
 open_from_menu(1, P2)
 nplay = 0
@@ -1369,13 +1375,13 @@ check(shown() == 0 and "NO MAIN HERE" in (status_line() or "") or "CAM KEYFRAMES
 nsub_files = len([k for k in FS if k[1].endswith(".prj")])
 frame([0x77]); frame()
 SUBP = newest_prj()
-pj5 = bytes(FS[("docs", SUBP)])
+pj5 = bytes(FS[("docs", SUBP)])[:-clo_tail(2)]
 tail_name = pj5[-(4 + 260 + 4 + 4 + len(bytes(FS[("docs", "old.rep")]))):]
 nsub = struct.unpack_from("<I", tail_name, 0)[0]
 nm = tail_name[4:264].split(b"\0")[0]
 off, ssz = struct.unpack_from("<iI", tail_name, 264)
 check(nsub == 1 and nm == b"old.rep" and off == -1000 and ssz == len(FS[("docs", "old.rep")])
-      and tail_name[272:] == bytes(FS[("docs", "old.rep")]), "F8 saves v5 with SUB 1 (name, offset %d, the sub .rep)" % off)
+      and tail_name[272:] == bytes(FS[("docs", "old.rep")]), "F8 saves v6 with SUB 1 (name, offset %d, the sub .rep)" % off)
 exit_ed()
 names = open_from_menu(0, SUBP)
 check(rd8(MODE) == 1 and frames_total() == n_early, "reopened project has the sub (%s frames)" % frames_total())
@@ -1463,7 +1469,7 @@ frs = slot_frames()
 check(not merged_ok(frs) and len(players(frs)) >= 4, "multi: four players %s" % players(frs))
 frame([0x77]); frame()
 MP = newest_prj()
-nb = bytes(FS[("docs", MP)])
+nb = bytes(FS[("docs", MP)])[:-clo_tail(4)]
 src_len = len(FS[("docs", "old.rep")])
 check(nb[-(3 * (268 + src_len) + 4):][:4] == struct.pack("<I", 3), "multi: F8 saves 3 subs in the project")
 exit_ed()
@@ -1722,6 +1728,110 @@ frame([0x75]); frame(); frame([0x0D]); frame()
 check(not findline(), "the find is cleared when the list opens again")
 frame([0x75]); frame()
 for _ in range(10): frame()
+
+# ---------------- clothes from another .rep (G / Shift+G) --------------------------
+def find_pick(name):                                       # in a list: F, type, Enter, then the entry
+    frame([ord('F')]); frame(); typ(name); frame([0x0D]); frame()
+    pick_rep(name)
+def open_found(name):
+    frame([0x75]); frame(); frame([0x0D]); frame(); find_pick(name)
+def clo_packets(bufs):
+    out = []
+    for f in pframes(bufs):
+        for k, (t, b, o, raw) in enumerate(f):
+            if t == 3 and raw[4] == 0 and k + 1 < len(f) and f[k + 1][0] == 19: out.append((raw[1], f[k + 1][1], f[k + 1][2]))
+    return out
+_cp = clo_packets(rep_bufs)
+MAIN_PI = _cp[0][0] if _cp else None
+outfit = bytearray(FS[("docs", "replay.rep")])
+for _i, _b, _o in _cp: outfit[8 + _b * 100000 + _o + 4:8 + _b * 100000 + _o + 8] = bytes([0x44, 0x33, 0x22, 0x11])
+OUT_CLO = bytes(outfit[8 + _cp[0][1] * 100000 + _cp[0][2]:][:120]) if _cp else None
+FS[("docs", "outfit.rep")] = outfit; touch(("docs", "outfit.rep"))
+FS[("docs", "noclo.rep")] = bytearray(b"GtaSA29" + bytes(1) + bytes([9, 0, 0, 0]) + struct.pack("<I", 1000) + bytes([8, 0, 0, 0]) + bytes(100000 - 12))
+touch(("docs", "noclo.rep"))
+for _ in range(10): frame()
+open_found("replay.rep")
+for _ in range(5): frame()
+check(MAIN_PI is not None, "clothes: the replay has a player PED_HEADER + CLOTHES")
+# the main player is in the world: pool slot used, CPlayerPed data -> clothes desc
+_slot = rd32(0x97F838 + 4 * MAIN_PI) if MAIN_PI is not None else -1
+if _slot >= 140 or _slot < 0: _slot = 3; wr32(0x97F838 + 4 * MAIN_PI, _slot)
+PED = 0x00500000 + _slot * 0x7C4
+wr8(0x00384200 + _slot, 0x00); wr32(PED + 0x480, 0x00387000); wr32(0x00387000 + 4, 0x00387100)
+state["dress"] = []
+frame([ord('G')]); frame()
+check(any(t.startswith("CLOTHES FOR MAIN PLAYER - SELECT A .rep FILE") for t in state["text"]), "G on the camera track: clothes list for the main player")
+find_pick("noclo.rep")
+check(toast_with("NO PLAYER CLOTHES IN noclo.rep") and not state["dress"], "a .rep without CLOTHES: message, nothing changes")
+frame([ord('G')]); frame(); find_pick("outfit.rep")
+d = state["dress"]
+check(toast_with("MAIN PLAYER CLOTHES: outfit.rep") and len(d) == 2 and d[0] == ("desc", 0x00387100, OUT_CLO) and d[1] == ("rebuild", PED, 1),
+      "outfit.rep chosen: the main player is dressed now (RestoreClothesDesc + RebuildPlayer) %s" % [x[:2] for x in d])
+check("CLOTHES: outfit.rep" in hudline("START"), "HUD shows the clothes: %s" % hudline("START")[-40:])
+hdr_main = bytes([3, MAIN_PI, 0, 0, 0, 0, 0, 0]) + bytes([19]) + bytes(119)
+r, ok = new_ped(hdr_main)
+check(ok and r and r[2] not in (0, 0x00386008) and bytes(uc.mem_read(r[2], 120)) == OUT_CLO,
+      "main player created again: with the chosen CLOTHES %s" % (r,))
+r, ok = new_ped(bytes([3, (MAIN_PI + 1) % 140, 0, 0, 0, 0, 0, 0]) + bytes([19]) + bytes(119))
+check(ok and r == (0x00386000, 0, 0x00386008), "another player: its own CLOTHES %s" % (r,))
+r, ok = new_ped(hdr_civ)
+check(ok and r == (0x00386000, 0, 0), "civilian: unchanged")
+# saved in the project (v6) and back on load / PLAY
+frame([0x77]); frame()
+P6 = newest_prj()
+raw6 = bytes(FS[("docs", P6)])
+check(struct.unpack_from("<I", raw6, 4)[0] == 6 and OUT_CLO in raw6 and b"outfit.rep" in raw6, "F8: project v6 with the clothes (%s)" % P6)
+exit_ed()
+if status_line(): exit_ed()                                # unsaved changes: F6 again
+state["dress"] = []
+open_found(P6)
+for _ in range(3): frame()
+d = state["dress"]
+check("CLOTHES: outfit.rep" in hudline("START") and all(x[0] != "desc" or x[2] == OUT_CLO for x in d),
+      "reopened: clothes outfit.rep loaded (%d dress calls: only if the player is already there)" % len(d))
+# (window player: the playback start rebuilt the pool maps) - the player in the world again
+_slot = rd32(0x97F838 + 4 * MAIN_PI)
+if _slot >= 140 or _slot < 0: _slot = 3; wr32(0x97F838 + 4 * MAIN_PI, _slot)
+PED = 0x00500000 + _slot * 0x7C4
+wr8(0x00384200 + _slot, 0x00); wr32(PED + 0x480, 0x00387000); wr32(0x00387000 + 4, 0x00387100)
+r, ok = new_ped(hdr_main)
+check(ok and r and bytes(uc.mem_read(r[2], 120)) == OUT_CLO, "reopened: created with the chosen CLOTHES")
+state["dress"] = []
+frame([0x10, ord('G')]); frame([0x10])
+d = state["dress"]
+check(toast_with("MAIN PLAYER CLOTHES: RECORDED") and len(d) == 2 and d[0][2] != OUT_CLO and d[0][2][0] == 19,
+      "Shift+G: back to the recorded clothes, dressed now")
+r, ok = new_ped(hdr_main)
+check(ok and r == (0x00386000, 0, 0x00386008), "after Shift+G: created with its own CLOTHES")
+check("CLOTHES:" not in hudline("START"), "HUD: no clothes line")
+exit_ed()
+if status_line(): exit_ed()                                # unsaved changes: F6 again
+# the clothes of a sub's player (SUB 1 track), moved / removed with the sub
+open_found("replay.rep")
+frame([ord('N')]); frame(); find_pick("old.rep")
+check(toast_with("SUB 1 ADDED"), "clothes: SUB 1 added")
+state["dress"] = []
+frame([ord('G')]); frame()
+check(any(t.startswith("CLOTHES FOR SUB 1 - SELECT A .rep FILE") for t in state["text"]), "G on the SUB 1 track: clothes list for SUB 1")
+find_pick("outfit.rep")
+check(toast_with("SUB 1 CLOTHES: outfit.rep") and "CLOTHES: outfit.rep" in hudline("START"), "SUB 1 clothes set: %s" % hudline("START")[-40:])
+_frs = slot_frames()
+_sub_pi = sorted(set(r[1] for fr in _frs for t, r, _b in fr if t == 3 and r[4] == 0) - {MAIN_PI})
+check(len(_sub_pi) == 1, "the SUB 1 player has its own ped index %s" % _sub_pi)
+if _sub_pi:
+    r, ok = new_ped(bytes([3, _sub_pi[0], 0, 0, 0, 0, 0, 0]) + bytes([19]) + bytes(119))
+    check(ok and r and bytes(uc.mem_read(r[2], 120)) == OUT_CLO, "SUB 1 player created with the chosen CLOTHES")
+    r, ok = new_ped(hdr_main)
+    check(ok and r == (0x00386000, 0, 0x00386008), "the main player keeps its own CLOTHES")
+frame([0x2E]); frame(); frame([0x2E]); frame()             # Del twice: remove SUB 1
+check(toast_with("SUB 1 REMOVED"), "SUB 1 removed")
+if _sub_pi:
+    r, ok = new_ped(bytes([3, _sub_pi[0], 0, 0, 0, 0, 0, 0]) + bytes([19]) + bytes(119))
+    check(ok and r == (0x00386000, 0, 0x00386008), "removed sub: its clothes are gone")
+exit_ed()
+if status_line(): exit_ed()                                # unsaved changes: F6 again
+wr8(0x00384200 + _slot, 0x80)
+for k in (("docs", "outfit.rep"), ("docs", "noclo.rep"), ("docs", P6)): FS.pop(k, None)
 
 # ---------------- game exit with the editor open ---------------------------------
 for _ in range(10): frame()

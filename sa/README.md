@@ -102,6 +102,8 @@ To watch the result, choose F6 → PLAY REPLAY and pick the `.prj` (trim, camera
 | | P | Preview from the start mark |
 | Tracks | ↑ / ↓ | Select the track to edit: CAMERA / WEATHER / TIME (/ SUB 1 … SUB 9 for the sub replays added) — K, Del, PgUp/PgDn and B apply to the selected track |
 | | N | Add a sub replay (up to 9): pick a `.rep` from the user folder; its track (SUB 1, SUB 2, …) appears and is selected |
+| | G | Clothes: pick a `.rep` from the user folder; the player of the current track wears that replay's player clothes (on a SUB n track: that sub's player, on the CAMERA / WEATHER / TIME tracks: the main player). The first player clothes in the file are used; a file without any shows a message. Saved in the project, also used by PLAY of the `.prj` |
+| | Shift+G | Clothes back to the recorded ones (the player of the current track) |
 | Weather track | K | Add a weather key with the current weather (updates it if one exists) |
 | | T or , / . | Change the selected weather key (the 23 San Andreas weather types: EXTRA SUNNY LA, SUNNY LA, … SANDSTORM DESERT, UNDERWATER, EXTRA COLOURS 1 / 2) |
 | Time track | K | Add a time key with the current time (updates it if one exists) |

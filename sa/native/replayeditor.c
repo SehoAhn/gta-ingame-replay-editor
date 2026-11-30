@@ -608,12 +608,83 @@ static void sub_smooth_map(void)
         }
     }
 }
+/* Clothes (G): the player of a track (0 = main, k + 1 = SUB k + 1) is
+   created with another replay's CLOTHES packet. The playback creates every
+   player from its PED_HEADER (type 0) + CLOTHES: DealWithNewPedPacket
+   0x45CEA0 copies them with RestoreClothesDesc 0x45C7D0 (desc, packet) and
+   RebuildPlayer 0x5A82C0 (ped, 1) - hk_newped passes the chosen packet; a
+   player already there is dressed with the same two calls. */
+#define CLO_SZ 120
+typedef struct { u32 on; u8 pkt[CLO_SZ]; char name[260]; } Clo;
+static Clo g_clo[1 + MAXSUB], ld_clo[1 + MAXSUB];
+static int ld_nclo;
+static int g_clo_idx[1 + MAXSUB];          /* project ped index of that player, -1 = none */
+static u8 g_clo_orig[1 + MAXSUB][CLO_SZ];  /* its recorded CLOTHES */
+static int g_clo_orig_ok[1 + MAXSUB];
+#define F_RESTORE_CLOTHES 0x45C7D0
+#define F_REBUILD_PLAYER 0x5A82C0
+static int frame_packets(int f, u8 **pk, int max);
+static int sub_packets(int k, int j, u8 **pk, int max);
+static u8 **clo_pk(void);
+static u8 **clo_spk(void);
+/* the first player PED_HEADER (+ CLOTHES) among packets pk[0..n) */
+static int clo_find(u8 **pk, int n, u8 *clo, int *ok)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (pk[i][0] == 3 && pk[i][4] == 0) {
+            if (i + 1 < n && pk[i + 1][0] == 19) { memcpy(clo, pk[i + 1], CLO_SZ); *ok = 1; }
+            return pk[i][1];
+        }
+    return -1;
+}
+static void clo_scan(void)
+{
+    int o, f, n, idx;
+    for (o = 0; o <= MAXSUB; o++) { g_clo_idx[o] = -1; g_clo_orig_ok[o] = 0; }
+    for (f = 0; f < mnf && f < 8 && g_clo_idx[0] < 0; f++) {
+        n = frame_packets(f, clo_pk(), 16384);
+        if (n > 0) g_clo_idx[0] = clo_find(clo_pk(), n, g_clo_orig[0], &g_clo_orig_ok[0]);
+    }
+    for (o = 1; o <= g_nsub; o++) {
+        Sub *S = &subs[o - 1];
+        for (f = 0, idx = -1; f < S->nf && f < 8 && idx < 0; f++) {
+            n = sub_packets(o - 1, f, clo_spk(), 16384);
+            if (n > 0) idx = clo_find(clo_spk(), n, g_clo_orig[o], &g_clo_orig_ok[o]);
+        }
+        g_clo_idx[o] = idx >= 0 ? S->pmap[idx] : -1;
+    }
+}
+static int clo_owner(int idx)
+{
+    int o;
+    for (o = 0; o <= g_nsub; o++) if (g_clo_idx[o] == idx && idx >= 0) return o;
+    return -1;
+}
+/* dress that player now, if it is in the world: the chosen or the recorded clothes */
+static void clo_apply(int o)
+{
+    int idx = g_clo_idx[o], slot;
+    u8 **pool = *(u8 ***)0xB74490, *ped, *pd, *desc;
+    const u8 *c = g_clo[o].on ? g_clo[o].pkt : g_clo_orig_ok[o] ? g_clo_orig[o] : 0;
+    if (idx < 0 || !pool || !c) return;
+    slot = ((int *)0x97F838)[idx];
+    if (slot < 0 || slot >= 140 || (pool[1][slot] & 0x80)) return;
+    ped = pool[0] + slot * 0x7C4;
+    pd = *(u8 **)(ped + 0x480);
+    if (!pd) return;
+    desc = *(u8 **)(pd + 4);
+    if (!desc) return;
+    ((void (__cdecl *)(u8 *, const u8 *))F_RESTORE_CLOTHES)(desc, c);
+    ((void (__cdecl *)(u8 *, int))F_REBUILD_PLAYER)(ped, 1);
+}
 static int build_project_(void);
 static int build_project(void)
 {
     int r = build_project_();
     ct_build();
     if (r) sub_smooth_map();
+    if (r) clo_scan();
     return r;
 }
 static int build_project_(void)
@@ -1102,7 +1173,7 @@ static void poll_keys(void)
 {
     static const u8 used[] = { 0x08, 0x09, 0x0D, 0x10, 0x11, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
                                0x27, 0x28, 0x2E, 0x31, 0x32, 0x33, 0x34, 0x35, 'A', 'B', 'C', 'D', 'E', 'F',
-                               'H', 'I', 'K', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'W', 'Z', 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
+                               'G', 'H', 'I', 'K', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'W', 'Z', 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
                                0xBB, 0xBC, 0xBD, 0xBE, 0xDB, 0xDD };
     static u8 inused[256];
     int i;
@@ -1422,6 +1493,8 @@ static int frame_packets(int f, u8 **pk, int max)
 }
 
 static u8 *g_spk[MAXPK];
+static u8 **clo_pk(void) { return g_pk; }
+static u8 **clo_spk(void) { return g_spk; }
 static int sub_packets(int k, int j, u8 **pk, int max)
 {
     Sub *S = &subs[k];
@@ -1932,9 +2005,11 @@ static int start_window(void)
 #define PRJ_MAGIC 0x41535052u                     /* "RPSA" (the Vice City version: "RPRJ") */
 #define PRJ_MAGIC_VC 0x4A525052u
 static int ld_vc;                                 /* the last read_prj found a Vice City project */
-#define PRJ_VERSION 5                             /* 4: + weather / time keys before the replay
+#define PRJ_VERSION 6                             /* 4: + weather / time keys before the replay
                                                      5: key / mark positions in ms from the main start
-                                                        + SUB 1 (name, offset, the sub .rep) at the end */
+                                                        + SUB 1 (name, offset, the sub .rep) at the end
+                                                     6: + u32 n, n x (u32 on, CLOTHES 120, name 260):
+                                                        main player, SUB 1 .. */
 #define REP_MAX (8 + MAXCH * BUFSZ)
 #define TMP_REP "ReplayEditor.tmp"                /* embedded replay extracted for the game's loader */
 typedef struct { u32 magic, version, nfr, t0, t1; int in, out, nkf; char src[260]; } PrjHdr;
@@ -1996,7 +2071,7 @@ static int read_prj(const char *name, PrjHdr *h, Key *keys, u32 *rep_size, int w
     ok = pReadFile(fh, h, sizeof(*h), &r, 0) && r == sizeof(*h);
     ld_vc = ok && h->magic == PRJ_MAGIC_VC;
     ok = ok && h->magic == PRJ_MAGIC
-         && h->version >= 2 && h->version <= 5 && h->nfr > 0 && h->nkf >= 0 && h->nkf <= MAXKF
+         && h->version >= 2 && h->version <= 6 && h->nfr > 0 && h->nkf >= 0 && h->nkf <= MAXKF
          && (h->version >= 5 || (h->in >= 0 && h->in <= h->out && h->out < (int)h->nfr));
     if (ok) ld_version = h->version;
     if (ok) {
@@ -2058,6 +2133,18 @@ static int read_prj(const char *name, PrjHdr *h, Key *keys, u32 *rep_size, int w
             }
         }
         if (!ok) g_nsub = 0;
+    }
+    ld_nclo = 0;
+    memset(ld_clo, 0, sizeof(ld_clo));
+    if (ok && want_rep && h->version >= 6) {                  /* clothes: main player, SUB 1 .. */
+        u32 n = 0, q;
+        ok = pReadFile(fh, &n, 4, &r, 0) && r == 4 && n <= 1 + MAXSUB;
+        for (q = 0; ok && q < n; q++) {
+            ok = pReadFile(fh, &ld_clo[q], sizeof(Clo), &r, 0) && r == sizeof(Clo);
+            ld_clo[q].name[259] = 0;
+            ld_clo[q].on = ld_clo[q].on && ld_clo[q].pkt[0] == 19;
+        }
+        if (ok) ld_nclo = (int)n; else { ld_nclo = 0; memset(ld_clo, 0, sizeof(ld_clo)); ok = 1; }   /* old reader rule: keep the project */
     }
     pCloseHandle(fh);
     return ok;
@@ -2165,6 +2252,11 @@ static int write_prj(const char *name)
         pWriteFile(fh, &S->len, 4, &we, 0); wsub += we;
         pWriteFile(fh, S->data, S->len, &we, 0); wsub += we;
         need += 268 + S->len;
+    }
+    {                                                       /* clothes: main player, SUB 1 .. */
+        u32 nc = (u32)(1 + g_nsub);
+        pWriteFile(fh, &nc, 4, &we, 0); wsub += we; need += 4;
+        pWriteFile(fh, g_clo, sizeof(Clo) * nc, &we, 0); wsub += we; need += sizeof(Clo) * nc;
     }
     pCloseHandle(fh);
     ok = w1 == sizeof(h) && w2 == sizeof(Key) * (u32)nall && w3 == 4 && w4 == g_srclen
@@ -2351,6 +2443,7 @@ static int start_session(const char *load, const char *src)
     char line[96], *e;
     int n;
     g_win = 0;
+    memset(g_clo, 0, sizeof(g_clo));
     if (load && g_srclen <= DIRECT_MAX && !g_nsub) {
         if (!play_file(load)) return 0;
         if (!g_srclen) src_from_game();
@@ -2491,6 +2584,10 @@ static void open_project(const char *name, int viewer)
     } else { ed.in = h.in; ed.out = h.out; }
     scopy(ed.prj, name, sizeof(ed.prj));       /* F7 saves back into this file */
     ed.active = 1;
+    {                                          /* clothes: before the players are created (or dressed now) */
+        int o;
+        for (o = 0; o < ld_nclo && o <= g_nsub; o++) { g_clo[o] = ld_clo[o]; if (g_clo[o].on) clo_apply(o); }
+    }
     if (viewer) {
         ed.viewer = 1;
         ed.need_step = 0;
@@ -3007,6 +3104,8 @@ static void looks_load(void)
 /* ------------------------------------------------------ SUB 1 .. SUB 9 editing */
 static u32 g_subdel_until;
 static int g_pick_slot;                    /* the sub the picker fills (= g_nsub: a new one) */
+static int g_pick_clo = -1;                /* >= 0: the picker chooses clothes for that player (0 main, k + 1 sub) */
+static char *clo_who(char *d, int o);
 
 /* rebuild the project table after a sub change; keys, marks and the shown
    moment of the main replay stay where they are */
@@ -3049,6 +3148,8 @@ static void drop_sub(int k)
     Sub tmp;
     int i;
     if (k < 0 || k >= g_nsub) return;
+    for (i = k + 1; i < MAXSUB; i++) g_clo[i] = g_clo[i + 1];     /* its clothes go, later subs move up */
+    memset(&g_clo[MAXSUB], 0, sizeof(Clo));
     for (i = 0; i < nkf; i++) {                    /* its keys: main player, camera where it was keyed */
         if (kf[i].tgt == k + 1) {
             float pl[3]; int c;
@@ -3093,6 +3194,7 @@ static void attach_sub(int k, const char *name)
     if (ok) { S->len = size; ok = sub_build(S); }
     if (ok) {
         scopy(S->name, name, sizeof(S->name));
+        memset(&g_clo[k + 1], 0, sizeof(Clo));             /* another player: its own clothes */
         if (added) { S->off = 0; g_nsub++; }
         ok = build_remap();
         if (!ok) { error_name("TOO MANY VEHICLES / PEDS WITH THIS SUB REPLAY: ", name); drop_sub(k); build_remap(); }
@@ -3426,8 +3528,41 @@ static int menu_keys_down(void)
     return key_now[K_MENU] != 0;
 }
 
+/* the first player CLOTHES of a .rep (in its first chunk) -> player o */
+static void clothes_from(int o, const char *name)
+{
+    static u8 b[8 + BUFSZ];
+    char line[160], *e;
+    void *fh;
+    u32 r = 0, off = 8, got = 0;
+    int found = 0, hdr = 0;
+    if (!pCreateFileA || !pReadFile) return;
+    cwd_docs();
+    fh = pCreateFileA(name, 0x80000000, 1, 0, 3, 0x80, 0);
+    if (fh != (void *)-1) { pReadFile(fh, b, sizeof(b), &r, 0); pCloseHandle(fh); }
+    cwd_game();
+    got = r;
+    if (got > 8 && b[0] == 'G' && b[1] == 't' && b[2] == 'a' && b[3] == 'S' && b[4] == 'A')
+        while (off < got && b[off] != 0 && b[off] <= PKT_MAX) {
+            u8 t = b[off];
+            if (off + PKT_SIZE[t] > got) break;
+            if (t == 19 && hdr) { memcpy(g_clo[o].pkt, b + off, CLO_SZ); found = 1; break; }
+            hdr = t == 3 && b[off + 4] == 0;
+            off += PKT_SIZE[t];
+        }
+    if (!found) { error_name("NO PLAYER CLOTHES IN ", name); return; }
+    g_clo[o].on = 1;
+    scopy(g_clo[o].name, name, sizeof(g_clo[o].name));
+    ed.dirty = 1;
+    clo_apply(o);
+    e = clo_who(line, o); e = sput(e, " CLOTHES: "); dput(e, name, 60);
+    message(line, 1500);
+    logs(line);
+}
+
 static void choose(const FileEnt *f, int mode)
 {
+    if (mode == 3 && g_pick_clo >= 0) { clothes_from(g_pick_clo, f->name); return; }
     if (mode == 3) { attach_sub(g_pick_slot, f->name); return; }
     if (mode == 0) {
         if (f->prj) open_project(f->name, 0);
@@ -3506,9 +3641,33 @@ static void menu_update(void)
     }
 }
 
+static void sub_picker(void);
+/* G: clothes for the player of the current track; Shift+G: its recorded ones */
+static char *clo_who(char *d, int o) { return o ? subname_put(sput(d, ""), o - 1) : sput(d, "MAIN PLAYER"); }
+static void clothes_keys(void)
+{
+    int o = ed.track >= TR_SUB ? ed.track - TR_SUB + 1 : 0;
+    char line[80], *e;
+    if (!pressed('G')) return;
+    if (o > g_nsub) { message("NO SUB REPLAY - N: ADD ONE", 1000); return; }
+    if (key_now[0x10]) {
+        e = clo_who(line, o);
+        if (!g_clo[o].on) { sput(e, " WEARS ITS RECORDED CLOTHES"); message(line, 1000); return; }
+        g_clo[o].on = 0; ed.dirty = 1;
+        clo_apply(o);
+        sput(e, " CLOTHES: RECORDED");
+        message(line, 1000);
+        return;
+    }
+    g_pick_clo = o;
+    sub_picker();
+    g_pick_clo = o;
+}
+
 /* SUB 1 track, K: pick a .rep in the editor */
 static void sub_picker(void)
 {
+    g_pick_clo = -1;
     menu.open = 1; menu.page = 1; menu.mode = 3; menu.sel = 0; menu.top = 0;
     menu.del_confirm = 0; menu.note_until = 0; menu.confirm_until = 0;
     menu.find[0] = 0; menu.finding = 0; menu.renaming = 0; g_typing = 0;
@@ -3712,6 +3871,7 @@ static void __cdecl hk_update(void)
         else if (g_nsub >= MAXSUB) message("UP TO 9 SUB REPLAYS - K ON A SUB TRACK REPLACES ONE", 1500);
         else { g_pick_slot = g_nsub; sub_picker(); }
     }
+    clothes_keys();
     f = shown_frame();
     if (repeat(0xDB)) { move_key(-1); f = shown_frame(); }      /* [ */
     if (repeat(0xDD)) { move_key(1); f = shown_frame(); }       /* ] */
@@ -3985,6 +4145,7 @@ static const char *HELP[] = {
     "                PGUP/PGDN: PREVIOUS/NEXT    T / SHIFT+T: TYPE / TARGET    B / SHIFT+B: INTERPOLATION (SMOOTH, LINEAR, EASE.., CUT)",
     "                P: PREVIEW FROM START MARK",
     "TRACKS     UP/DOWN: SELECT TRACK (CAMERA / WEATHER / TIME / SUB 1..9)    N: ADD A SUB REPLAY (UP TO 9)",
+    "                G: CLOTHES FROM A .rep (SUB TRACK: THAT SUB'S PLAYER, OTHERS: MAIN PLAYER)    SHIFT+G: RECORDED CLOTHES",
     "                WEATHER  T OR ,/.: CHANGE TYPE        TIME  ,/.: -/+ 10 MIN (SHIFT: 1 HOUR)",
     "                SUB n  K: REPLACE SUB REPLAY    DEL: REMOVE    [ / ]: MOVE -/+1 FRAME (SHIFT: 1 SEC)",
     "TRIM         I: SET START    O: SET END    SHIFT+I/O: RESET",
@@ -4140,14 +4301,16 @@ static void draw_editor_hud(void)
             e = sput(e, "  "); e = sput(e, ip_name(kf[ed.sel].cut, 0));
         }
         if (at >= 0) e = sput(e, "    [ON KEYFRAME]");
-        if (ed.freecam) { e = sput(e, "    FOV "); iput(e, (int)(ed.fc.fov + 0.5f), 0); }
+        if (ed.freecam) { e = sput(e, "    FOV "); e = iput(e, (int)(ed.fc.fov + 0.5f), 0); }
+        if (g_clo[0].on) { e = sput(e, "    CLOTHES: "); dput(e, g_clo[0].name, 30); }
     } else if (ed.track >= TR_SUB) {
         int k = ed.track - TR_SUB;
         e = sput(e, "      "); e = sput(e, track_name(ed.track)); e = sput(e, ": ");
         if (k < g_nsub) {
             Sub *S = &subs[k];
             e = dput(e, S->name, 30); e = sput(e, "    START "); e = offs_put(e, S->off);
-            e = sput(e, "    LOOKS: "); dput(e, S->looks[0] ? S->looks : "NONE", 60);
+            e = sput(e, "    LOOKS: "); e = dput(e, S->looks[0] ? S->looks : "NONE", 40);
+            if (g_clo[k + 1].on) { e = sput(e, "    CLOTHES: "); dput(e, g_clo[k + 1].name, 30); }
         }
         else sput(e, "NONE    N: ADD A SUB REPLAY");
     } else {
@@ -4232,8 +4395,9 @@ static void draw_menu(void)
     rect(x0, y0, x1, y1, 0, 0, 0, 205);
     rect(x0, y0, x0 + g_w * 0.004f, y1, 235, 125, 40, 240);
     {
-        char *t = sput(title3, g_pick_slot < g_nsub ? "REPLACE " : "ADD ");
-        t = subname_put(t, g_pick_slot); sput(t, " - SELECT A .rep FILE");
+        char *t;
+        if (g_pick_clo >= 0) { t = sput(title3, "CLOTHES FOR "); t = clo_who(t, g_pick_clo); sput(t, " - SELECT A .rep FILE"); }
+        else { t = sput(title3, g_pick_slot < g_nsub ? "REPLACE " : "ADD "); t = subname_put(t, g_pick_slot); sput(t, " - SELECT A .rep FILE"); }
     }
     text(x0 + g_w * 0.025f * K, y0 + lh * 0.4f, 1.0f, 235, 125, 40, TITLES[menu.mode]);
     text(x1 - g_w * 0.045f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
@@ -4439,6 +4603,10 @@ static int __cdecl hk_newped(u8 *pkt, int b, u8 *clothes)
     u8 *before = 0;
     if (!clothes && pkt && pkt[4] == 0 && pkt[8] == 19) clothes = pkt + 8;
     if (!clothes && pkt && pkt[4] == 0) { logs("player PED_HEADER without CLOTHES: skipped"); return 0; }
+    if (pkt && pkt[4] == 0 && (ed.active || ed.viewer)) {   /* clothes from another replay (G) */
+        int o = clo_owner(pkt[1]);
+        if (o >= 0 && g_clo[o].on) clothes = g_clo[o].pkt;
+    }
     slot = pkt ? ((int *)0x97F838)[pkt[1]] : -1;
     if (g_diag_peds > 0 && slot >= 0) before = *(u8 **)0xB74490 ? ((((u8 *)(*(u32 **)0xB74490)[1])[slot] & 0x80) ? 0 : (u8 *)(*(u32 **)0xB74490)[0] + slot * 0x7C4) : 0;
     r = ((int (__cdecl *)(u8 *, int, u8 *))orig_newped)(pkt, b, clothes);
