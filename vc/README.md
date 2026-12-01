@@ -1,4 +1,4 @@
-# Replay Editor for GTA Vice City (v1.04)
+# Replay Editor for GTA Vice City (v1.05)
 
 A CLEO mod that works like the GTA IV video editor. Open a replay saved with F2 inside the game,
 re-shoot the camera, trim the start and end, and save the result as a project file.
@@ -93,7 +93,9 @@ To watch the result, choose F6 → PLAY REPLAY and pick the `.prj` (trim, camera
 | | PgUp / PgDn | Select the previous / next keyframe |
 | | T | Change type: RECORDED CAMERA → FOLLOW PLAYER → LOOK AT PLAYER → FOLLOW & LOOK AT PLAYER → FREE |
 | | Shift+T | Change the target player: MAIN PLAYER → SUB 1 → … → SUB n (the sub replays loaded) |
-| | B / Shift+B | Interpolation to the next keyframe, forward / backward: SMOOTH → LINEAR → EASE IN → EASE OUT → EASE IN-OUT → CONSTANT SPEED → CUT (see below) |
+| | B / Shift+B | Interpolation to the next keyframe, forward / backward: SMOOTH → LINEAR → EASE IN → EASE OUT → EASE IN-OUT → CONSTANT SPEED → CUSTOM → CUT (see below) |
+| | V | Curve graph of the selected keyframe's segment (to the next keyframe): edit its interpolation curve (CUSTOM, see below). Also on the WEATHER / TIME tracks |
+| | Ctrl+C / Ctrl+V | Copy the curve of the selected segment / paste it on another segment (also between the CAMERA, WEATHER and TIME tracks) |
 | | P | Preview from the start mark |
 | Tracks | ↑ / ↓ | Select the track to edit: CAMERA / WEATHER / TIME (/ MUSIC when music is set / SUB 1 … SUB 9 for the sub replays added) — K, Del, PgUp/PgDn and B apply to the selected track |
 | | N | Add a sub replay (up to 9): pick a `.rep` from the user folder; its track (SUB 1, SUB 2, …) appears and is selected |
@@ -128,10 +130,39 @@ Each keyframe sets how the camera moves from it to the next keyframe:
 | EASE OUT | Slows down and stops at the next keyframe |
 | EASE IN-OUT | Starts and stops at a standstill |
 | CONSTANT SPEED | The SMOOTH curve at an even speed along the path (no speeding up / slowing down when keyframes are unevenly spaced) |
+| CUSTOM | The SMOOTH curve, moved along it as drawn in the curve graph (V) |
 | CUT | Holds this keyframe, then jumps to the next one |
 
 The easing types also apply to the direction, roll and field of view. On the CAMERA lane, segments other than SMOOTH have a
 thin speed bar (bright = fast, dark = slow). Projects from older versions open unchanged (SMOOTH / CUT).
+
+### Curve graph (V) — CUSTOM interpolation
+
+V opens a graph of the selected keyframe's segment (to the next keyframe) on the CAMERA, WEATHER or TIME track:
+across = time through the segment, up = progress. On the CAMERA track the progress is the share of the distance along
+the path, so the graph is the movement itself: a straight line is an even speed, steep = fast, flat = slow. On the
+WEATHER / TIME tracks it is the weather change / time-lapse.
+
+- The curve runs from the bottom left to the top right and is shaped by two points (like a Bezier timing curve).
+  The graph first shows the segment's current interpolation; moving a point makes the segment CUSTOM, starting
+  from that shape.
+- A point may go below 0 % / above 100 % (down to −50 % / up to 150 %): the camera then passes the next keyframe a
+  little and comes back (overshoot). The weather / time tracks stay within 0 – 100 %.
+- The camera on screen follows every change; a red line in the graph marks the frame on screen.
+
+| Key (graph open) | Action |
+|---|---|
+| Mouse | Moves the graph's own cursor (the camera does not turn while the graph is open); left button drags the point under the cursor |
+| Tab | Select the other point |
+| ← → ↑ ↓ | Move the selected point by 1 % (Shift: 10 %) |
+| 1 – 6 | Presets: straight line / EASE IN / EASE OUT / EASE IN-OUT / strong EASE IN-OUT / overshoot |
+| R | Straight line |
+| , / . | Previous / next frame (Shift: 1 second) — the arrow keys move the point instead |
+| PgUp / PgDn | Previous / next keyframe: the graph shows its segment |
+| Ctrl+C / Ctrl+V | Copy / paste a curve |
+| V | Close the graph |
+
+The curves are saved in the project. The last keyframe (no next one) and CUT segments have no curve to edit.
 
 ### Weather / time tracks
 
@@ -139,7 +170,7 @@ thin speed bar (bright = fast, dark = slow). Projects from older versions open u
 - Weather: with LINEAR it changes gradually to the next key using the game's weather transition; with CUT it switches at the next key.
 - Time: with LINEAR the clock runs until the next key's time (time-lapse, always forward — it can pass midnight, e.g. 23:00 → 02:00);
   with CUT it stays at that time until the next key.
-- B / Shift+B on these tracks: LINEAR → EASE IN → EASE OUT → EASE IN-OUT → CUT (the easing types make the weather change or
+- B / Shift+B on these tracks: LINEAR → EASE IN → EASE OUT → EASE IN-OUT → CUSTOM → CUT (the easing types make the weather change or
   the time-lapse start slowly and/or end slowly).
 - Before the first key, the recorded weather and time are used. The status line shows the current weather and time.
 - Weather and time are saved in the `.prj` and applied in the editor and in PLAY REPLAY → `.prj` playback.

@@ -681,14 +681,14 @@ def frac15():
     return sum(x * y for x, y in zip(q, d)) / sum(x * x for x in d)
 def cat(u): return 0.5 * (u + 3 * u * u - 2 * u ** 3)   # spline with the end keys doubled
 EXPECT = [("SMOOTH", cat(0.25)), ("LINEAR", 0.25), ("EASE IN", cat(0.0625)), ("EASE OUT", cat(0.4375)),
-          ("EASE IN-OUT", cat(0.15625)), ("CONSTANT SPEED", 0.25)]
+          ("EASE IN-OUT", cat(0.15625)), ("CONSTANT SPEED", 0.25), ("CUSTOM", 0.25)]   # CUSTOM: straight = by distance
 frame([0x21]); frame([ord('B')]); frame()
 for name, want in EXPECT:
     got = frac15()
     check(name in hudline("KEYFRAMES") and abs(got - want) < 0.01,
           "interp %s: progress at u=0.25 is %.3f (want %.3f) [%s]" % (name, got, want, hudline("KEYFRAMES")[-40:]))
     frame([0x21]); frame([ord('B')]); frame()
-check("CUT" in hudline("KEYFRAMES"), "B after CONSTANT SPEED -> CUT (wraps): %s" % hudline("KEYFRAMES")[-30:])
+check("CUT" in hudline("KEYFRAMES"), "B after CUSTOM -> CUT (wraps): %s" % hudline("KEYFRAMES")[-30:])
 frame([0x21]); frame([ord('T')]); frame()
 order = [hudline("KEYFRAMES")]
 frame([ord('T')]); frame(); order.append(hudline("KEYFRAMES"))
@@ -866,6 +866,8 @@ for nm, uu in (("EASE IN", 0.25), ("EASE OUT", 0.75), ("EASE IN-OUT", 0.5)):
     check(ts and ts[0].endswith("  " + nm) and abs(clk() - want) <= 1,
           "time %s: frame 90 = %s (want ~%s) %s" % (nm, hm(clk()), hm(want), ts))
 frame([0x21]); frame([ord('B')]); frame(); goto(90)
+check(abs(clk() - (B + 355) % 1440) <= 1 and "CUSTOM" in hudline("START"), "time CUSTOM (straight): frame 90 = %s (want ~%s)" % (hm(clk()), hm(B + 355)))
+frame([0x21]); frame([ord('B')]); frame(); goto(90)
 check(clk() == (B + 60) % 1440 and "CUT" in hudline("START"), "CUT: holds %s until the next key (%s)" % (hm(B + 60), hm(clk())))
 frame([0x21]); frame([ord('B')]); frame()
 check("LINEAR" in hudline("START"), "B after CUT -> LINEAR (wraps)")
@@ -899,8 +901,8 @@ check(("docs", P1) in FS, P1 + " written in the user folder")
 src_bytes = bytes(FS[("docs", "replay.rep")])
 pj = bytes(FS[("docs", P1)])
 ENV = 4 + 8 * 2 + 4 + 8 * 2          # weather keys (2) + time keys (2), 8 bytes each
-MUS_TAIL = 272                       # v6: music (u32 on, name 260, start, volume)
-check(struct.unpack_from("<I", pj, 4)[0] == 6 and len(pj) == 292 + 48 * 2 + ENV + 4 + len(src_bytes) + 4 + MUS_TAIL
+MUS_TAIL = 276                       # v6: music (u32 on, name 260, start, volume); v7: + CUSTOM curves (u32 n = 0 here)
+check(struct.unpack_from("<I", pj, 4)[0] == 7 and len(pj) == 292 + 48 * 2 + ENV + 4 + len(src_bytes) + 4 + MUS_TAIL
       and pj[292 + 96 + ENV + 4:-4 - MUS_TAIL] == src_bytes and pj[-4 - MUS_TAIL:-MUS_TAIL] == bytes(4) and pj[-MUS_TAIL:] == bytes(MUS_TAIL),
       "project v6: keys + weather/time keys + the source replay byte for byte + no sub (%d bytes)" % len(pj))
 PRJ_IN, PRJ_OUT = struct.unpack_from("<ii", pj, 20)
@@ -1343,11 +1345,11 @@ for _ in range(10): frame()
 for _ in range(10): frame()
 frame([0x75]); frame()
 check("DELETE PROJECT" in state["text"], "F6 menu has a third item DELETE PROJECT")
-check("v1.04" in state["text"], "F6 panel header shows v1.04")
+check("v1.05" in state["text"], "F6 panel header shows v1.05")
 frame([0x26]); frame()                                    # Up wraps to the third item
 frame([0x0D]); frame()
 names = list_names()
-check("v1.04" in state["text"], "file list header shows v1.04")
+check("v1.05" in state["text"], "file list header shows v1.05")
 check(any(t.startswith("DELETE PROJECT - SELECT") for t in state["text"]) and names and all(n.endswith(".prj") for n in names),
       "DELETE PROJECT lists only .prj files: %s" % names)
 idx = names.index("old.edit.prj")
@@ -1566,9 +1568,9 @@ check(labels() and status_line() and not mus_line(), "Down: SUB 1 track after MU
 frame([0x26]); frame()
 frame([0x77]); frame()
 MP7 = newest_prj(); raw7 = bytes(FS[("docs", MP7)])
-tail = raw7[-272:]
+tail = raw7[-276:-4]
 on7, nm7, off7, vol7 = struct.unpack_from("<I", tail, 0)[0], tail[4:264].split(b"\0")[0], struct.unpack_from("<i", tail, 264)[0], struct.unpack_from("<i", tail, 268)[0]
-check(struct.unpack_from("<I", raw7, 4)[0] == 6 and on7 == 1 and nm7 == b"song.mp3" and vol7 == 90 and b"\xff\xfb\x90\x00" not in raw7,
+check(struct.unpack_from("<I", raw7, 4)[0] == 7 and on7 == 1 and nm7 == b"song.mp3" and vol7 == 90 and b"\xff\xfb\x90\x00" not in raw7,
       "F8: project v6 with the music name, start %d ms, volume %d%% - no mp3 data" % (off7, vol7))
 exit_ed()
 if status_line(): exit_ed()
@@ -1584,7 +1586,7 @@ nw = WO.get("writes", 0); frame(); frame()
 check(WO.get("writes", 0) == nw, "missing .mp3: no sound")
 frame([0x20]); frame()
 frame([0x77]); frame()
-tail = bytes(FS[("docs", newest_prj())])[-272:]
+tail = bytes(FS[("docs", newest_prj())])[-276:-4]
 check(struct.unpack_from("<I", tail, 0)[0] == 1 and tail[4:264].split(b"\0")[0] == b"song.mp3" and struct.unpack_from("<i", tail, 264)[0] == off7,
       "saving again keeps the missing music's name and start")
 exit_ed()
@@ -1634,6 +1636,168 @@ check(toast_with("MUSIC REMOVED") and labels() == ["CAMERA", "WEATHER", "TIME", 
 exit_ed()
 if status_line(): exit_ed()
 for k in [k for k in FS if k[0] == "docs" and k[1].endswith(".mp3")]: FS.pop(k)
+
+# ---------------- CUSTOM curves (V graph, B, Ctrl+C / Ctrl+V, project v7) ----------
+def seg_u(t, fa, fb): return (t - fa) / (fb - fa)     # VC: frames (no smooth playback)
+def bz(a, b, s): r = 1 - s; return 3 * r * r * s * a + 3 * r * s * s * b + s ** 3
+def cvy(c, x):                                             # same as curve_y
+    if x <= 0: return 0.0
+    if x >= 1: return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(24):
+        s = 0.5 * (lo + hi)
+        if bz(c[0], c[2], s) < x: lo = s
+        else: hi = s
+    return bz(c[1], c[3], 0.5 * (lo + hi))
+P_LIN, P_IN, P_OUT, P_BACK = (1 / 3, 1 / 3, 2 / 3, 2 / 3), (1 / 3, 0, 2 / 3, 1 / 3), (1 / 3, 2 / 3, 2 / 3, 1), (0.34, 1.5, 0.64, 1)
+for _ in range(10): frame()
+open_from_menu(0, "replay.rep")
+frame([0x09]); frame()
+CK = []
+for k in range(3):
+    if k:
+        for _ in range(2): frame([0x10, 0x27]); frame([0x10])
+        for _ in range(20): frame([ord('D')])
+    frame([ord('K')]); frame(); CK.append(campos())
+frame([0x09]); frame()
+check("KEYFRAMES 3" in hudline("KEYFRAMES") and shown() == 120, "curves: 3 camera keys at 1 / 61 / 121 (%s)" % hudline("KEYFRAMES"))
+def cvtexts(): return [t for t in state["text"] if t.startswith("CURVE  ")]
+def prog(k, fr):                                           # progress along key k -> k + 1 at frame fr (graph open: , / .)
+    fw_, bk_ = (0xBE, 0xBC) if "CURVE" in status_line() else (0x27, 0x25)
+    while shown() < fr: frame([fw_]); frame()
+    while shown() > fr: frame([bk_]); frame()
+    d = [b - a for a, b in zip(CK[k], CK[k + 1])]
+    q = [c - a for a, c in zip(CK[k], campos())]
+    return sum(x * y for x, y in zip(q, d)) / sum(x * x for x in d)
+frame([0x24]); frame(); frame([0x21]); frame()
+frame([ord('V')]); frame()
+check("CURVE" in status_line() and any(t.startswith("CURVE  CAMERA KEY 1 TO 2  FRAME 1 - 61  SMOOTH (EDIT: CUSTOM)") for t in cvtexts()),
+      "V: the graph of key 1 > 2 opens, SMOOTH not changed yet %s" % cvtexts())
+sp0 = status_line().split("   ")[2]
+frame([ord('2')]); frame()
+check("CUSTOM" in hudline("KEYFRAMES") and status_line().split("   ")[2] == sp0,
+      "graph key 2: EASE IN preset -> CUSTOM, the speed keys are not used (%s)" % sp0)
+U = seg_u(15, 0, 60); got = prog(0, 15)
+check(abs(got - cvy(P_IN, U)) < 0.01, "CUSTOM EASE IN preset: distance share at frame 16 %.3f (want %.3f)" % (got, cvy(P_IN, U)))
+for _ in range(5): frame([0x26]); frame()
+frame([0x09]); frame()
+for _ in range(2): frame([0x10, 0x25]); frame([0x10])
+C1 = (1 / 3, 0.05, 2 / 3 - 0.2, 1 / 3)
+got = prog(0, 15)
+check(abs(got - cvy(C1, U)) < 0.01 and "CURVE" in status_line(), "arrows / Tab / Shift: points moved, frame 16 %.3f (want %.3f)" % (got, cvy(C1, U)))
+check(any(t.startswith("POINT 2   47% TIME  33% DISTANCE") for t in state["text"]), "point readout: %s" % [t for t in state["text"] if t.startswith("POINT")])
+# mouse: own cursor from the centre of the plot to point 1, drag it
+frame([ord('1')]); frame()
+PH, PW = 1080 * 0.44, 1080 * 0.44 * 0.85
+def mv(dx, dy, held, inv=0):                              # the game's mouse state: left button byte, deltas (flipped when inverted)
+    wr8(0x94D788, 0x80 if held else 0); wr8(0xA10A4D, inv)
+    fset(0x94D790, dx); fset(0x94D794, -dy if inv else dy)                  # 1 pixel per unit
+    frame()
+    return fget(0x94D790), fget(0x94D794)
+frame([0x09]); frame()                                     # Tab: point 2 selected, the drag picks point 1
+mz = mv(-PW / 6, PH / 2 / 6, False)
+mv(0, 0, True)
+mv(PW * 0.1, -PH / 2 * 0.2, True); mv(0, 0, False)
+C2 = (1 / 3 + 0.1, 1 / 3 + 0.2, 2 / 3, 2 / 3)
+got = prog(0, 15)
+check(mz == (0.0, 0.0) and abs(got - cvy(C2, U)) < 0.01,
+      "mouse: drag point 1 (+10%% time, +20%%), the mouse is not passed on %s: frame 16 %.3f (want %.3f)" % (mz, got, cvy(C2, U)))
+frame([ord('1')]); frame()
+mv(-PW * 0.1, PH / 2 * 0.2, False, 1)                     # cursor back onto point 1 (preset 1), with "invert vertically" set
+mv(0, 0, True, 1); mv(PW * 0.1, -PH / 2 * 0.2, True, 1); mv(0, 0, False, 1)
+got = prog(0, 15); wr8(0xA10A4D, 0)
+check(abs(got - cvy(C2, U)) < 0.01, "mouse with \"invert vertically\" set: the cursor is not inverted, same drag (%.3f)" % got)
+# copy / paste to key 2 (the graph follows the selection)
+frame([0x11, ord('C')]); frame([0x11])
+check(toast_with("CURVE COPIED"), "Ctrl+C copies the curve")
+frame([0x22]); frame()
+check(any(t.startswith("CURVE  CAMERA KEY 2 TO 3") for t in cvtexts()), "PgDn: the graph shows key 2 > 3 %s" % cvtexts())
+frame([0x11, ord('V')]); pasted = toast_with("CURVE PASTED - KEYFRAME 2: CUSTOM"); frame([0x11])
+U2 = seg_u(75, 60, 120); got2 = prog(1, 75)
+check(pasted and "CURVE" in status_line() and abs(got2 - cvy(C2, U2)) < 0.01,
+      "Ctrl+V pastes it on key 2 (graph stays open): frame 76 %.3f (want %.3f)" % (got2, cvy(C2, U2)))
+frame([ord('3')]); frame()
+got2 = prog(1, 75)
+frame([0x21]); frame(); frame([0x21]); frame(); got = prog(0, 15)
+check(abs(got2 - cvy(P_OUT, U2)) < 0.01 and abs(got - cvy(C2, U)) < 0.01, "editing key 2's curve leaves key 1's alone")
+frame([ord('6')]); frame()
+U7 = seg_u(42, 0, 60); got = prog(0, 42)
+check(got > 1.0 and cvy(P_BACK, U7) > 1.0, "overshoot preset: past key 2 at frame 43 (%.3f)" % got)
+frame([ord('V')]); frame()
+f0 = shown(); frame([0x27]); frame()
+check("CURVE" not in status_line() and not cvtexts() and shown() == f0 + 1, "V closes the graph, arrows step frames again")
+frame([ord('B')]); frame()
+check("CUT" in hudline("KEYFRAMES"), "B on CUSTOM -> CUT")
+frame([ord('V')]); frame()
+check(toast_with("CUT SEGMENT") and not cvtexts(), "V on a CUT segment: message, no graph")
+frame([0x10, ord('B')]); frame([0x10])
+got = prog(0, 42)
+check("CUSTOM" in hudline("KEYFRAMES") and got > 1.0, "Shift+B back to CUSTOM: its curve kept (%.3f)" % got)
+frame([0x22]); frame(); frame([0x22]); frame()
+frame([ord('V')]); frame()
+check(toast_with("NO SEGMENT TO EDIT"), "V on the last key: no segment")
+# weather / time tracks: a time lapse with an EASE IN curve, overshoot clamped
+for _ in range(2): frame([0x28]); frame()
+frame([0x24]); frame()
+wr8(C_H, 12); wr8(C_M, 0); wr16(C_S, 0)
+frame([ord('K')]); frame()
+for _ in range(2): frame([0x10, 0x27]); frame([0x10])
+frame([ord('K')]); frame()
+for _ in range(12): frame([0xBE]); frame()
+frame([0x21]); frame()
+frame([ord('V')]); frame()
+check(any(t.startswith("CURVE  TIME KEY 1 TO 2  FRAME 1 - 61  LINEAR (EDIT: CUSTOM)") for t in cvtexts()), "V on the TIME track %s" % cvtexts())
+frame([ord('2')]); frame()
+for _ in range(30): frame([0xBE]); frame()
+Ut = seg_u(30, 0, 60); want = 720 + int(120 * cvy(P_IN, Ut))
+check(abs(clk() - want) <= 1, "TIME CUSTOM EASE IN: frame 31 = %s (want ~%s)" % (hm(clk()), hm(want)))
+frame([ord('6')]); frame()
+mx = 0
+for _ in range(30): frame([0xBE]); frame(); mx = max(mx, clk())
+check(mx <= 840, "TIME overshoot curve: clamped, never past the next key (%s)" % hm(mx))
+frame([0x11, ord('V')]); pasted = toast_with("CURVE PASTED"); frame([0x11])
+for _ in range(30): frame([0xBC]); frame()
+want = 720 + int(120 * cvy(C2, Ut))
+check(pasted and abs(clk() - want) <= 1, "camera curve pasted on the time track: frame 31 = %s (want ~%s)" % (hm(clk()), hm(want)))
+frame([ord('V')]); frame()
+# save + reopen: v7 with the curves
+frame([0x77]); frame()
+CP = newest_prj(); raw = bytes(FS[("docs", CP)])
+nc = 0
+for n in range(1, 6):
+    off = len(raw) - 4 - 16 * n
+    if struct.unpack_from("<I", raw, off)[0] == n: nc = n; break
+cvs = [struct.unpack_from("<4f", raw, len(raw) - 16 * nc + 16 * i) for i in range(nc)]
+check(struct.unpack_from("<I", raw, 4)[0] == 7 and nc == 3 and any(abs(c[1] - 1.5) < 1e-6 for c in cvs),
+      "F8: project v7 with 3 curves at the end (%s)" % [tuple(round(x, 3) for x in c) for c in cvs])
+exit_ed()
+if status_line(): exit_ed()
+open_found(CP)
+frame([0x24]); frame(); frame([0x21]); frame()
+for _ in range(42): frame([0x27]); frame()
+d = [b - a for a, b in zip(CK[0], CK[1])]; q = [c - a for a, c in zip(CK[0], campos())]
+got = sum(x * y for x, y in zip(q, d)) / sum(x * x for x in d)
+check("CUSTOM" in hudline("KEYFRAMES") and got > 1.0, "reopened: key 1 CUSTOM with its overshoot curve (%.3f)" % got)
+for _ in range(2): frame([0x28]); frame()
+frame([0x24]); frame()
+for _ in range(30): frame([0x27]); frame()
+check(abs(clk() - (720 + int(120 * cvy(C2, Ut)))) <= 1, "reopened: the time curve too (%s)" % hm(clk()))
+# a bad curve in the file: cleaned (NaN -> straight line, out of range -> clamped)
+bad = bytearray(raw)
+struct.pack_into("<4f", bad, len(bad) - 16 * nc, float("nan"), 0.5, 0.5, 0.5)
+struct.pack_into("<4f", bad, len(bad) - 16 * nc + 16, 3.0, 9.0, -2.0, -9.0)
+FS[("docs", "badcurve.edit.prj")] = bad; touch(("docs", "badcurve.edit.prj"))
+exit_ed()
+if status_line(): exit_ed()
+open_found("badcurve.edit.prj")
+check(rd8(MODE) == 1 and status_line(), "a project with bad curve values opens")
+frame([0x77]); frame()
+raw2 = bytes(FS[("docs", newest_prj())])
+c0 = struct.unpack_from("<4f", raw2, len(raw2) - 16 * nc); c1 = struct.unpack_from("<4f", raw2, len(raw2) - 16 * nc + 16)
+check(max(abs(a - b) for a, b in zip(c0, P_LIN)) < 1e-6 and c1 == (1.0, 1.5, 0.0, -0.5), "bad curves cleaned: %s %s" % (c0, c1))
+exit_ed()
+if status_line(): exit_ed()
+FS.pop(("docs", "badcurve.edit.prj"))
 
 # ---------------- game exit with the editor open ---------------------------------
 for _ in range(10): frame()

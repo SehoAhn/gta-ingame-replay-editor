@@ -59,6 +59,9 @@ void *__cdecl memcpy(void *d, const void *s, unsigned n) { u8 *p = (u8 *)d; cons
 #define A_SCREEN_H      0x9B48E8
 #define A_MOUSE_X       0x94D790   /* float, this frame */
 #define A_MOUSE_Y       0x94D794
+#define A_MOUSE_LMB     0x94D788   /* NewMouseControllerState left button (0x80 = down; DirectInput: no VK_LBUTTON) */
+#define A_MOUSE_INVX    0xA10A4C   /* menu "invert mouse" horizontally / vertically: the game has */
+#define A_MOUSE_INVY    0xA10A4D   /*   already flipped the deltas (CPad::UpdateMouse) */
 #define A_CAM_MATRIX    0x7E4688   /* TheCamera matrix: right, fwd, up, pos (16 B rows) */
 #define A_SCENE_CAMERA  0x7E4E90   /* RwCamera *Scene.camera */
 #define A_FOV           0x696658   /* CDraw::ms_fFOV */
@@ -196,12 +199,12 @@ static float catmull(float p0, float p1, float p2, float p3, float u)
 
 /* interpolation of a segment (key -> next key), stored in the key's 'cut' byte:
    0 / 1 keep their old meaning (SMOOTH / CUT) so older projects load unchanged */
-enum { IP_SMOOTH, IP_CUT, IP_LINEAR, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CONST, IP_N };
-static const char *IP_NAME[IP_N] = { "SMOOTH", "CUT", "LINEAR", "EASE IN", "EASE OUT", "EASE IN-OUT", "CONSTANT SPEED" };
-/* B order: camera SMOOTH > LINEAR > EASE IN > EASE OUT > EASE IN-OUT > CONSTANT SPEED > CUT
-            weather / time (value 0 = linear there) LINEAR > EASE IN > EASE OUT > EASE IN-OUT > CUT */
-static const u8 IP_CAM_ORDER[] = { IP_SMOOTH, IP_LINEAR, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CONST, IP_CUT };
-static const u8 IP_ENV_ORDER[] = { IP_SMOOTH, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CUT };
+enum { IP_SMOOTH, IP_CUT, IP_LINEAR, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CONST, IP_CUSTOM, IP_N };
+static const char *IP_NAME[IP_N] = { "SMOOTH", "CUT", "LINEAR", "EASE IN", "EASE OUT", "EASE IN-OUT", "CONSTANT SPEED", "CUSTOM" };
+/* B order: camera SMOOTH > LINEAR > EASE IN > EASE OUT > EASE IN-OUT > CONSTANT SPEED > CUSTOM > CUT
+            weather / time (value 0 = linear there) LINEAR > EASE IN > EASE OUT > EASE IN-OUT > CUSTOM > CUT */
+static const u8 IP_CAM_ORDER[] = { IP_SMOOTH, IP_LINEAR, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CONST, IP_CUSTOM, IP_CUT };
+static const u8 IP_ENV_ORDER[] = { IP_SMOOTH, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CUSTOM, IP_CUT };
 static int ip_next(int cur, int env, int dir)
 {
     const u8 *o = env ? IP_ENV_ORDER : IP_CAM_ORDER;
@@ -226,6 +229,61 @@ static float ease_speed(int ip, float u)
     if (ip == IP_EASEOUT) return 2.0f * (1.0f - u);
     if (ip == IP_EASEINOUT) return 6.0f * u * (1.0f - u);
     return 1.0f;
+}
+
+/* CUSTOM: a cubic Bezier timing curve from (0,0) to (1,1) with the handles
+   (x1,y1) / (x2,y2) (x in 0..1, y in -0.5..1.5: overshoot). The key's spare
+   byte (Key.rsv / EKey.rsv) is its id in cpool (0 = none: straight line);
+   keys copied from another share the id until one of them is edited. */
+typedef struct { float x1, y1, x2, y2; } Curve;
+#define NCV 256
+#define CV_YMIN (-0.5f)
+#define CV_YMAX 1.5f
+static Curve cpool[NCV];
+static const Curve CV_PRESET[6] = {                     /* graph keys 1-6 */
+    { 1.0f / 3, 1.0f / 3, 2.0f / 3, 2.0f / 3 },         /* straight line */
+    { 1.0f / 3, 0.0f, 2.0f / 3, 1.0f / 3 },             /* EASE IN (u^2, exact) */
+    { 1.0f / 3, 2.0f / 3, 2.0f / 3, 1.0f },             /* EASE OUT (exact) */
+    { 1.0f / 3, 0.0f, 2.0f / 3, 1.0f },                 /* EASE IN-OUT (smoothstep, exact) */
+    { 0.76f, 0.0f, 0.24f, 1.0f },                       /* strong EASE IN-OUT */
+    { 0.34f, 1.5f, 0.64f, 1.0f },                       /* overshoot (back) */
+};
+/* the curve of a segment: its own (CUSTOM) or the one its type equals */
+static Curve seg_curve(int ip, int id)
+{
+    if (ip == IP_CUSTOM) return id > 0 && id < NCV ? cpool[id] : CV_PRESET[0];
+    return CV_PRESET[ip == IP_EASEIN ? 1 : ip == IP_EASEOUT ? 2 : ip == IP_EASEINOUT ? 3 : 0];
+}
+static float bez(float a, float b, float s) { float r = 1.0f - s; return 3.0f * r * r * s * a + 3.0f * r * s * s * b + s * s * s; }
+/* y at x: x(s) = x is solved by bisection (x(s) rises: handles' x in 0..1) */
+static float curve_y(const Curve *c, float x)
+{
+    float lo = 0.0f, hi = 1.0f, s = x;
+    int i;
+    if (x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    for (i = 0; i < 24; i++) {
+        s = 0.5f * (lo + hi);
+        if (bez(c->x1, c->x2, s) < x) lo = s; else hi = s;
+    }
+    return bez(c->y1, c->y2, 0.5f * (lo + hi));
+}
+static float curve_speed(const Curve *c, float x)
+{
+    float a = x - 0.02f < 0 ? 0 : x - 0.02f, b = x + 0.02f > 1 ? 1 : x + 0.02f;
+    return (curve_y(c, b) - curve_y(c, a)) / (b - a);
+}
+static void cv_sane(Curve *c)                   /* file values: NaN / out of range -> straight / clamped */
+{
+    if (!(c->x1 == c->x1) || !(c->y1 == c->y1) || !(c->x2 == c->x2) || !(c->y2 == c->y2)) { *c = CV_PRESET[0]; return; }
+    c->x1 = fclamp(c->x1, 0.0f, 1.0f); c->x2 = fclamp(c->x2, 0.0f, 1.0f);
+    c->y1 = fclamp(c->y1, CV_YMIN, CV_YMAX); c->y2 = fclamp(c->y2, CV_YMIN, CV_YMAX);
+}
+/* progress of a weather / time segment (0..1) */
+static float ease_k(int ip, int id, float u)
+{
+    if (ip == IP_CUSTOM) { Curve c = seg_curve(ip, id); return fclamp(curve_y(&c, u), 0.0f, 1.0f); }
+    return ease(ip, u);
 }
 
 /* ---------------------------------------------------------------- string */
@@ -809,9 +867,10 @@ static int eval_path(float t, Pose *out)
     lin = ip == IP_LINEAR;
     st = b->tgt;                                   /* the segment follows / looks at its first key's target */
     if (fol) { key_off(a, st, oa); key_off(b, st, ob); key_off(c, st, oc); key_off(d, st, od); }
-    if (ip == IP_CONST && u > 0) {                 /* constant speed along the path: arc-length table */
-        float len[17], q[3], prev[3], tot = 0, want;
+    if ((ip == IP_CONST || ip == IP_CUSTOM) && u > 0) {   /* by the distance along the path: arc-length table */
+        float len[17], q[3], prev[3], tot = 0, want, v = u;
         int s;
+        if (ip == IP_CUSTOM) { Curve cv = seg_curve(ip, kf[i].rsv); v = curve_y(&cv, u); }   /* distance share at time u */
         for (s = 0; s <= 16; s++) {
             float us = (float)s / 16.0f;
             for (k = 0; k < 3; k++)
@@ -820,8 +879,9 @@ static int eval_path(float t, Pose *out)
             len[s] = tot;
             prev[0] = q[0]; prev[1] = q[1]; prev[2] = q[2];
         }
-        if (tot > 0.05f) {                         /* hardly moving (only turning): keep u */
-            want = u * tot;
+        u = v;
+        if (tot > 0.05f && v >= 0.0f && v <= 1.0f) {   /* hardly moving (only turning) / overshoot: the curve's u */
+            want = v * tot;
             for (s = 1; s < 16 && len[s] < want; s++) {}
             u = ((float)(s - 1) + (len[s] > len[s - 1] ? (want - len[s - 1]) / (len[s] - len[s - 1]) : 0.0f)) / 16.0f;
             u = fclamp(u, 0.0f, 1.0f);
@@ -924,7 +984,7 @@ static void poll_keys(void)
 {
     static const u8 used[] = { 0x08, 0x09, 0x0D, 0x10, 0x11, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
                                0x27, 0x28, 0x2E, 0x31, 0x32, 0x33, 0x34, 0x35, 'A', 'B', 'C', 'D', 'E', 'F',
-                               'H', 'I', 'K', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'W', 'Z', 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
+                               'H', 'I', 'K', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'Z', 0x01, 0x36, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
                                0xBB, 0xBC, 0xBD, 0xBE, 0xDB, 0xDD };
     static u8 inused[256];
     int i;
@@ -933,9 +993,10 @@ static void poll_keys(void)
     if (g_typing)
         for (i = 0x1B; i <= 0xDF; i++) if (!inused[i]) poll_key(i);
 }
-static int pressed(int k) { return key_now[k] && !key_prev[k]; }
+static u8 g_kmask[256];                         /* keys taken by the curve graph this frame */
+static int pressed(int k) { return key_now[k] && !key_prev[k] && !g_kmask[k]; }
 /* pressed, then auto-repeat after 12 frames every 2 frames */
-static int repeat(int k) { return pressed(k) || (key_hold[k] > 12 && (key_hold[k] & 1)); }
+static int repeat(int k) { return pressed(k) || (!g_kmask[k] && key_hold[k] > 12 && (key_hold[k] & 1)); }
 
 static u32 now_ms(void) { return pTimeGetTime ? pTimeGetTime() : 0; }
 
@@ -1080,7 +1141,7 @@ static int env_seg(int tr, float t, int *i0, float *u)
     *i0 = i;
     *u = 0;
     if (i + 1 < n && ek[tr][i].cut != IP_CUT)
-        *u = ease(ek[tr][i].cut, (t - (float)ek[tr][i].frame) / (float)(ek[tr][i + 1].frame - ek[tr][i].frame));
+        *u = ease_k(ek[tr][i].cut, ek[tr][i].rsv, (t - (float)ek[tr][i].frame) / (float)(ek[tr][i + 1].frame - ek[tr][i].frame));
     return 1;
 }
 
@@ -1171,7 +1232,7 @@ static void update_freecam(float dt)
     if (key_now['Q']) mv[2] -= 1;
     for (k = 0; k < 3; k++) ed.fc.pos[k] += mv[k] * sp;
     if (key_now['Z']) ed.fc.roll -= 1.0f * dt;
-    if (key_now['C']) ed.fc.roll += 1.0f * dt;
+    if (key_now['C'] && !key_now[0x11]) ed.fc.roll += 1.0f * dt;   /* (Ctrl+C: copy a curve) */
     if (pressed('R')) ed.fc.roll = 0;
     if (key_now[0xBD]) ed.fc.fov += 30.0f * dt;   /* '-' zoom out */
     if (key_now[0xBB]) ed.fc.fov -= 30.0f * dt;   /* '=' zoom in  */
@@ -1585,11 +1646,13 @@ static int start_window(void)
        0 = not embedded) -> the project loads even without its .rep
    nfr/t0/t1 identify the recording of the source .rep */
 #define PRJ_MAGIC 0x4A525052u                     /* "RPRJ" */
-#define PRJ_VERSION 6                             /* 4: + weather / time keys before the replay
+#define PRJ_VERSION 7                             /* 4: + weather / time keys before the replay
                                                      5: key / mark positions in ms from the main start
                                                         + SUB 1 (name, offset, the sub .rep) at the end
                                                      6: + music: u32 on, name 260 (an .mp3 of the user
-                                                        folder, not its data), s32 start ms, s32 volume % */
+                                                        folder, not its data), s32 start ms, s32 volume %
+                                                     7: + CUSTOM curves: u32 n, n x Curve (16 bytes), the
+                                                        ids 1 .. n of the keys' spare byte */
 #define REP_MAX (8 + MAXCH * BUFSZ)
 #define TMP_REP "ReplayEditor.tmp"                /* embedded replay extracted for the game's loader */
 typedef struct { u32 magic, version, nfr, t0, t1; int in, out, nkf; char src[260]; } PrjHdr;
@@ -1625,6 +1688,8 @@ static int read_src_file(const char *name)
 static EKey ld_ek[2][MAXEK];               /* env keys of the last read_prj (v4) */
 static int ld_nek[2];
 static u32 ld_version;
+static Curve ld_cv[NCV];                   /* CUSTOM curves of the last read_prj (v7) */
+static int ld_ncv;
 
 /* buffer for a sub .rep of size bytes (whole chunks, zero padded) */
 static int sub_alloc(Sub *S, u32 size)
@@ -1649,7 +1714,7 @@ static int read_prj(const char *name, PrjHdr *h, Key *keys, u32 *rep_size, int w
     fh = pCreateFileA(name, 0x80000000, 1, 0, 3, 0x80, 0);   /* GENERIC_READ, OPEN_EXISTING */
     if (fh == (void *)-1) return 0;
     ok = pReadFile(fh, h, sizeof(*h), &r, 0) && r == sizeof(*h) && h->magic == PRJ_MAGIC
-         && h->version >= 2 && h->version <= 6 && h->nfr > 0 && h->nkf >= 0 && h->nkf <= MAXKF
+         && h->version >= 2 && h->version <= 7 && h->nfr > 0 && h->nkf >= 0 && h->nkf <= MAXKF
          && (h->version >= 5 || (h->in >= 0 && h->in <= h->out && h->out < (int)h->nfr));
     if (ok) ld_version = h->version;
     if (ok) {
@@ -1672,7 +1737,7 @@ static int read_prj(const char *name, PrjHdr *h, Key *keys, u32 *rep_size, int w
                     if (v < 0 || v >= mx) ld_ek[tr][j].val = 0;
                     {   /* interpolation: linear / easing / CUT; anything else -> linear */
                         u8 c = ld_ek[tr][j].cut;
-                        ld_ek[tr][j].cut = c == IP_CUT || c == IP_EASEIN || c == IP_EASEOUT || c == IP_EASEINOUT ? c : IP_SMOOTH;
+                        ld_ek[tr][j].cut = c == IP_CUT || c == IP_EASEIN || c == IP_EASEOUT || c == IP_EASEINOUT || c == IP_CUSTOM ? c : IP_SMOOTH;
                     }
                     if (h->version < 5 && (ld_ek[tr][j].frame < 0 || ld_ek[tr][j].frame >= (int)h->nfr)) ld_ek[tr][j].frame = 0;
                 }
@@ -1723,6 +1788,15 @@ static int read_prj(const char *name, PrjHdr *h, Key *keys, u32 *rep_size, int w
         if (ld_mus.vol > 100) ld_mus.vol = 100;
         if (ld_mus.off > 600000 || ld_mus.off < -600000) ld_mus.off = 0;
         if (!ld_mus.on) memset(&ld_mus, 0, sizeof(ld_mus));
+    }
+    ld_ncv = 0;
+    if (ok && want_rep && h->version >= 7) {                  /* CUSTOM curves 1 .. n (key .rsv = id) */
+        u32 n = 0, q;
+        if (pReadFile(fh, &n, 4, &r, 0) && r == 4 && n < NCV
+            && (!n || (pReadFile(fh, &ld_cv[1], sizeof(Curve) * n, &r, 0) && r == sizeof(Curve) * n))) {
+            ld_ncv = (int)n;
+            for (q = 1; q <= n; q++) cv_sane(&ld_cv[q]);
+        }
     }
     pCloseHandle(fh);
     return ok;
@@ -1841,6 +1915,17 @@ static int write_prj(const char *name)
         pWriteFile(fh, &g_mus.off, 4, &we, 0); wsub += we;
         pWriteFile(fh, &g_mus.vol, 4, &we, 0); wsub += we;
         need += 272;
+    }
+    {                                                       /* CUSTOM curves 1 .. n (ids in the keys) */
+        u32 nc = 0;
+        int t2;
+        for (i = 0; i < nall; i++) if (allk[i].rsv > nc) nc = allk[i].rsv;
+        for (t2 = 0; t2 < 2; t2++) {
+            for (i = 0; i < nek[t2]; i++) if (ek[t2][i].rsv > nc) nc = ek[t2][i].rsv;
+            for (i = 0; i < nhek[t2]; i++) if (hek[t2][i].rsv > nc) nc = hek[t2][i].rsv;
+        }
+        pWriteFile(fh, &nc, 4, &we, 0); wsub += we; need += 4;
+        if (nc) { pWriteFile(fh, &cpool[1], sizeof(Curve) * nc, &we, 0); wsub += we; need += sizeof(Curve) * nc; }
     }
     pCloseHandle(fh);
     ok = w1 == sizeof(h) && w2 == sizeof(Key) * (u32)nall && w3 == 4 && w4 == g_srclen
@@ -2152,9 +2237,11 @@ static void open_project(const char *name, int viewer)
         if (kf[i].type >= KF_NTYPES) kf[i].type = KF_FREE;                     /* unknown type */
         if (kf[i].cut >= IP_N) kf[i].cut = IP_SMOOTH;                          /* unknown interpolation */
         if (kf[i].tgt > g_nsub) kf[i].tgt = 0;                                 /* its sub is not loaded */
-        kf[i].rsv = 0;
+        if (kf[i].rsv > ld_ncv) kf[i].rsv = 0;                                 /* curve id (v7), else none */
     } }
     memcpy(ek, ld_ek, sizeof(ek));
+    { int i, tr; for (tr = 0; tr < 2; tr++) for (i = 0; i < ld_nek[tr]; i++) if (ek[tr][i].rsv > ld_ncv) ek[tr][i].rsv = 0; }
+    memcpy(cpool, ld_cv, sizeof(cpool));
     nek[0] = ld_nek[0]; nek[1] = ld_nek[1];
     nkf = h.nkf;
     if (ld_version >= 5) {                     /* positions are ms from the main start */
@@ -3164,7 +3251,7 @@ static struct {
 static short vis[MAXFILES];            /* the listed files (FIND filter): menu.sel / top index vis[] */
 static int nvis;
 #define MENU_ITEMS 3
-#define RE_VERSION "v1.04"                 /* shown at the right end of the F6 panel header */
+#define RE_VERSION "v1.05"                 /* shown at the right end of the F6 panel header */
 
 static void scan(const char *pattern, const char *ext, int prj)
 {
@@ -3587,7 +3674,7 @@ static void env_keys(int f, int shift)
         } else if (n + nhek[tr] >= MAXEK) message("KEYFRAME LIMIT REACHED (64)", 0);
         else {
             for (j = n; j > i; j--) k[j] = k[j - 1];
-            k[i].frame = f; k[i].val = (short)val; k[i].cut = i > 0 ? k[i - 1].cut : 0; k[i].rsv = 0;
+            k[i].frame = f; k[i].val = (short)val; k[i].cut = i > 0 ? k[i - 1].cut : 0; k[i].rsv = i > 0 ? k[i - 1].rsv : 0;
             nek[tr] = ++n; *sel = i; ed.dirty = 1;
             env_toast(tr, i, " ADDED - FRAME ");
         }
@@ -3926,6 +4013,7 @@ static void mus_load_prj(void)
     if (res != 1) mus_error(res, g_mus.name);
 }
 
+static void curve_keys(int f, int shift);
 static void __cdecl hk_update(void)
 {
     int shift, f, i;
@@ -3933,6 +4021,7 @@ static void __cdecl hk_update(void)
     u32 now;
     if (!g_installed) { ((vfn)orig_update)(); return; }
     poll_keys();
+    memset(g_kmask, 0, sizeof(g_kmask));        /* curve graph: keys it takes this frame */
     now = pTimeGetTime ? pTimeGetTime() : ed.last_ms + 33;
     dt = fclamp((float)(int)(now - ed.last_ms) * 0.001f, 0.0f, 0.1f);
     ed.last_ms = now;
@@ -3983,6 +4072,8 @@ static void __cdecl hk_update(void)
         message(line, 3000);
     }
     shift = key_now[0x10];
+    f = shown_frame();
+    curve_keys(f, shift);                                  /* V: curve graph (takes its keys / the mouse) */
     f = shown_frame();
     if (pressed('H')) ed.help = !ed.help;
     if (pressed(0x20)) {                                   /* Space */
@@ -4177,6 +4268,7 @@ static const char *HELP[] = {
     "KEYFRAMES  K: ADD/UPDATE AT THIS FRAME    DEL: DELETE SELECTED    [ / ]: MOVE SELECTED -/+1 FRAME",
     "                PGUP/PGDN: PREVIOUS/NEXT    T / SHIFT+T: TYPE / TARGET    B / SHIFT+B: INTERPOLATION (SMOOTH, LINEAR, EASE.., CUT)",
     "                P: PREVIEW FROM START MARK",
+    "                V: CURVE GRAPH OF THE SELECTED SEGMENT (CUSTOM INTERPOLATION)    CTRL+C / CTRL+V: COPY / PASTE ITS CURVE",
     "TRACKS     UP/DOWN: SELECT TRACK (CAMERA / WEATHER / TIME / MUSIC / SUB 1..9)    N: ADD A SUB REPLAY (UP TO 9)",
     "                WEATHER  T OR ,/.: CHANGE TYPE        TIME  ,/.: -/+ 10 MIN (SHIFT: 1 HOUR)",
     "                SUB n  K: REPLACE SUB REPLAY    DEL: REMOVE    [ / ]: MOVE -/+1 FRAME (SHIFT: 1 SEC)",
@@ -4277,7 +4369,9 @@ static void draw_lane(int tr, float x0, float x1, float y, int selected)
             rect(kx, y + g_h * 0.005f, nx, yb - g_h * 0.005f, kc[0], kc[1], kc[2], cut ? 90 : 200);
             if (!cut && !last && ip != IP_SMOOTH)          /* speed bar: bright = fast, dark = slow */
                 for (j = 0; j < 8; j++) {
-                    float sp = ease_speed(ip, ((float)j + 0.5f) / 8.0f) / 1.5f;
+                    float sp;
+                    if (ip == IP_CUSTOM) { Curve cv = seg_curve(ip, kf[i].rsv); sp = curve_speed(&cv, ((float)j + 0.5f) / 8.0f) / 1.5f; }
+                    else sp = ease_speed(ip, ((float)j + 0.5f) / 8.0f) / 1.5f;
                     int v = 40 + (int)(215.0f * fclamp(sp, 0.0f, 1.0f));
                     rect(kx + (nx - kx) * (float)j / 8.0f, yb - g_h * 0.0045f, kx + (nx - kx) * (float)(j + 1) / 8.0f, yb - g_h * 0.0015f, (u8)v, (u8)v, (u8)v, 230);
                 }
@@ -4290,7 +4384,7 @@ static void draw_lane(int tr, float x0, float x1, float y, int selected)
         } else {
             const EKey *a = &ek[tr - 1][i], *b = last ? a : &ek[tr - 1][i + 1];
             for (j = 0; j < 8; j++) {                      /* 8 steps of the segment */
-                float u0 = (float)j / 8.0f, ua = cut || last ? 0.0f : ease(ip, u0 + 0.0625f);
+                float u0 = (float)j / 8.0f, ua = cut || last ? 0.0f : ease_k(ip, a->rsv, u0 + 0.0625f);
                 if (tr == TR_WEATHER) lerp_col(c, WEATHER_COL[a->val], WEATHER_COL[b->val], ua);
                 else time_col(c, cut || last ? (float)a->val : time_lerp(a->val, b->val, ua));
                 rect(kx + (nx - kx) * u0, y + g_h * 0.004f, kx + (nx - kx) * (u0 + 0.125f), yb - g_h * 0.004f, c[0], c[1], c[2], 210);
@@ -4303,6 +4397,221 @@ static void draw_lane(int tr, float x0, float x1, float y, int selected)
         if (i == sel && selected) rect(kx - 6.0f, y - g_h * 0.003f, kx + 6.0f, yb + g_h * 0.003f, 255, 255, 255, 255);
         rect(kx - 4.0f, y, kx + 4.0f, yb, c[0], c[1], c[2], 255);
     }
+}
+
+/* ------------------------------------------------------- curve graph (V)
+   The interpolation curve of the selected key's segment (to the next key)
+   on the CAMERA / WEATHER / TIME track: x = time through the segment, y =
+   progress (camera: share of the distance along the path). Editing a point
+   makes the segment CUSTOM with its own curve, starting from the shape it
+   had. Mouse: an own cursor (the game's mouse deltas, not passed on to the
+   camera while the graph is open), left button drags a point. */
+static struct { int open, sel, drag, lb; float cx, cy; } g_cv;
+static Curve g_clip;
+static int g_clip_ok;
+
+/* the segment being edited: its interpolation byte / curve id, frames */
+static int cv_target(u8 **cut, u8 **id, int *fa, int *fb, int *key)
+{
+    int tr = ed.track;
+    if (tr == TR_CAM) {
+        if (ed.sel < 0 || ed.sel + 1 >= nkf) return 0;
+        *cut = &kf[ed.sel].cut; *id = &kf[ed.sel].rsv; *fa = kf[ed.sel].frame; *fb = kf[ed.sel + 1].frame; *key = ed.sel;
+        return 1;
+    }
+    if (tr == TR_WEATHER || tr == TR_TIME) {
+        int s = esel[tr - 1];
+        EKey *k = ek[tr - 1];
+        if (s < 0 || s + 1 >= nek[tr - 1]) return 0;
+        *cut = &k[s].cut; *id = &k[s].rsv; *fa = k[s].frame; *fb = k[s + 1].frame; *key = s;
+        return 1;
+    }
+    return 0;
+}
+static void cv_mark(u8 *used)
+{
+    int i, tr;
+    memset(used, 0, NCV);
+    for (i = 0; i < nkf; i++) used[kf[i].rsv]++;
+    for (i = 0; i < nhk; i++) used[hkf[i].rsv]++;
+    for (tr = 0; tr < 2; tr++) {
+        for (i = 0; i < nek[tr]; i++) used[ek[tr][i].rsv]++;
+        for (i = 0; i < nhek[tr]; i++) used[hek[tr][i].rsv]++;
+    }
+}
+/* the segment's own editable curve: CUSTOM, not shared with another key */
+static Curve *cv_edit(u8 *cut, u8 *id)
+{
+    static u8 used[NCV];
+    Curve c = seg_curve(*cut, *id);
+    int n;
+    cv_mark(used);
+    if (*cut == IP_CUSTOM && *id && used[*id] == 1) return &cpool[*id];
+    for (n = 1; n < NCV && used[n]; n++) {}
+    if (n >= NCV) { message("CURVE LIMIT REACHED", 1000); return 0; }
+    cpool[n] = c;
+    *id = (u8)n; *cut = IP_CUSTOM;
+    ed.dirty = 1;
+    return &cpool[n];
+}
+
+/* plot area: x 0..1 left -> right, y CV_YMIN..CV_YMAX bottom -> top */
+static void cv_box(float *x0, float *y0, float *x1, float *y1)
+{
+    float h = g_h * 0.44f;
+    *x0 = g_w * 0.055f; *x1 = *x0 + h * 0.85f;
+    *y1 = panel_top() - g_h * 0.075f; *y0 = *y1 - h;
+}
+static float cv_X(float x) { float a, b, c, d; cv_box(&a, &b, &c, &d); return a + (c - a) * x; }
+static float cv_Y(float v) { float a, b, c, d; cv_box(&a, &b, &c, &d); return d - (d - b) * (v - CV_YMIN) / (CV_YMAX - CV_YMIN); }
+
+static void cv_msg(const char *what, int key)
+{
+    char line[100], *e = sput(line, what);
+    e = sput(e, " - KEYFRAME "); e = iput(e, key + 1, 0); sput(e, ": CUSTOM");
+    message(line, 700);
+}
+
+static void curve_keys(int f, int shift)
+{
+    u8 *cut, *id;
+    int fa, fb, key, has = cv_target(&cut, &id, &fa, &fb, &key), ctrl = key_now[0x11], i;
+    Curve *c;
+    if (ctrl && pressed('C')) {                         /* Ctrl+C / Ctrl+V: copy / paste a curve */
+        g_kmask['C'] = 1;
+        if (!has) message("NO SEGMENT - SELECT A KEY THAT HAS A NEXT KEY (CAMERA / WEATHER / TIME)", 1200);
+        else { g_clip = seg_curve(*cut, *id); g_clip_ok = 1; message("CURVE COPIED", 700); }
+    }
+    if (ctrl && pressed('V')) {
+        g_kmask['V'] = 1;
+        if (!g_clip_ok) message("NO CURVE COPIED - CTRL+C ON A SEGMENT FIRST", 1000);
+        else if (!has) message("NO SEGMENT - SELECT A KEY THAT HAS A NEXT KEY (CAMERA / WEATHER / TIME)", 1200);
+        else if ((c = cv_edit(cut, id)) != 0) { *c = g_clip; ed.dirty = 1; cv_msg("CURVE PASTED", key); }
+    } else if (pressed('V')) {
+        if (g_cv.open) g_cv.open = 0;
+        else if (!has) message("NO SEGMENT TO EDIT - SELECT A KEY THAT HAS A NEXT KEY (CAMERA / WEATHER / TIME)", 1200);
+        else if (*cut == IP_CUT) message("CUT SEGMENT - B: CHOOSE ANOTHER INTERPOLATION FIRST", 1200);
+        else { g_cv.open = 1; g_cv.drag = 0; g_cv.lb = 1; g_cv.cx = cv_X(0.5f); g_cv.cy = cv_Y(0.5f); }
+    }
+    if (!g_cv.open) return;
+    if (!has || *cut == IP_CUT) { g_cv.open = 0; return; }   /* the segment is gone */
+    {
+        static const u8 TAKEN[] = { 0x01, 0x09, 0x25, 0x26, 0x27, 0x28, 'R', 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0xBC, 0xBE };
+        float st = shift ? 0.1f : 0.01f, dx = 0, dy = 0, mx = GF(A_MOUSE_X), my = GF(A_MOUSE_Y);
+        int pre = -1;
+        if (pressed(0x09)) g_cv.sel ^= 1;                                  /* Tab: other point */
+        if (repeat(0x25)) dx = -st;
+        if (repeat(0x27)) dx = st;
+        if (repeat(0x26)) dy = st;
+        if (repeat(0x28)) dy = -st;
+        for (i = 0; i < 6; i++) if (pressed(0x31 + i)) pre = i;            /* 1-6: presets, R: straight */
+        if (pressed('R')) pre = 0;
+        if (f >= 0 && repeat(0xBC)) { ed.paused = 1; seek(f - (shift ? 30 : 1)); }   /* , / .: frame */
+        if (f >= 0 && repeat(0xBE)) { ed.paused = 1; seek(f + (shift ? 30 : 1)); }
+        /* mouse: own cursor; the camera does not get the movement */
+        int lb = (G8(A_MOUSE_LMB) & 0x80) || key_now[0x01], lb_down = lb && !g_cv.lb;
+        g_cv.lb = lb;
+        if (G8(A_MOUSE_INVX)) mx = -mx;                                    /* the cursor is never inverted */
+        if (G8(A_MOUSE_INVY)) my = -my;
+        g_cv.cx = fclamp(g_cv.cx + mx, 0.0f, g_w - 1.0f);              /* 1 pixel per mouse unit */
+        g_cv.cy = fclamp(g_cv.cy + my, 0.0f, g_h - 1.0f);
+        GF(A_MOUSE_X) = 0; GF(A_MOUSE_Y) = 0;
+        if (lb_down) {                                                     /* left button: the nearest point */
+            Curve s = seg_curve(*cut, *id);
+            float d1x = g_cv.cx - cv_X(s.x1), d1y = g_cv.cy - cv_Y(s.y1), d2x = g_cv.cx - cv_X(s.x2), d2y = g_cv.cy - cv_Y(s.y2);
+            float a = d1x * d1x + d1y * d1y, b = d2x * d2x + d2y * d2y, r = g_h * 0.03f;
+            g_cv.drag = 0;
+            if (a <= b && a < r * r) { g_cv.sel = 0; g_cv.drag = 1; }
+            else if (b < r * r) { g_cv.sel = 1; g_cv.drag = 1; }
+        }
+        if (!lb) g_cv.drag = 0;
+        for (i = 0; i < (int)sizeof(TAKEN); i++) g_kmask[TAKEN[i]] = 1;
+        if (pre >= 0 || dx != 0 || dy != 0 || (g_cv.drag && (mx != 0 || my != 0))) {
+            c = cv_edit(cut, id);
+            if (!c) return;
+            if (pre >= 0) *c = CV_PRESET[pre];
+            else {
+                float *px = g_cv.sel ? &c->x2 : &c->x1, *py = g_cv.sel ? &c->y2 : &c->y1;
+                if (g_cv.drag) {
+                    float a, b, cc, d;
+                    cv_box(&a, &b, &cc, &d);
+                    *px = (g_cv.cx - a) / (cc - a);
+                    *py = CV_YMIN + (d - g_cv.cy) / (d - b) * (CV_YMAX - CV_YMIN);
+                } else { *px += dx; *py += dy; }
+            }
+            cv_sane(c);
+            ed.dirty = 1;
+        }
+    }
+}
+
+static char *pct_put(char *e, float v)
+{
+    int p = (int)(v * 100.0f + (v >= 0 ? 0.5f : -0.5f));
+    if (p < 0) { *e++ = '-'; p = -p; }
+    e = iput(e, p, 0);
+    return sput(e, "%");
+}
+
+static void draw_curve(void)
+{
+    static const char *TXT[] = { "MOUSE: DRAG A POINT", "TAB: OTHER POINT", "ARROWS: MOVE IT (SHIFT x10)",
+                                 "1-6: PRESETS", "   LINE / IN / OUT / IN-OUT", "   STRONG IN-OUT / OVERSHOOT",
+                                 "R: STRAIGHT LINE", ", / .: FRAME -/+1 (SHIFT 1 SEC)",
+                                 "CTRL+C / CTRL+V: COPY / PASTE", "V: CLOSE" };
+    u8 *cut, *id;
+    int fa, fb, key, i, n = 120;
+    float x0, y0, x1, y1, tx, lh = g_h * 0.026f * K, t;
+    char line[160], *e;
+    Curve c;
+    if (!g_cv.open || !cv_target(&cut, &id, &fa, &fb, &key)) return;
+    c = seg_curve(*cut, *id);
+    cv_box(&x0, &y0, &x1, &y1);
+    tx = x1 + g_w * 0.02f;                                                /* text right of the graph */
+    rect(x0 - g_w * 0.04f, y0 - g_h * 0.05f, tx + g_w * 0.21f * K, y1 + g_h * 0.03f, 0, 0, 0, 185);
+    e = sput(line, "CURVE  "); e = sput(e, TR_NAME[ed.track]); e = sput(e, " KEY "); e = iput(e, key + 1, 0);
+    e = sput(e, " TO "); e = iput(e, key + 2, 0); e = sput(e, "  FRAME "); e = iput(e, fa + 1, 0); e = sput(e, " - "); e = iput(e, fb + 1, 0);
+    e = sput(e, "  "); e = sput(e, ip_name(*cut, ed.track != TR_CAM));
+    if (*cut != IP_CUSTOM) sput(e, " (EDIT: CUSTOM)");
+    text(x0 - g_w * 0.03f, y0 - g_h * 0.040f, 0.65f, 255, 255, 255, line);
+    for (i = 0; i < (int)(sizeof(TXT) / sizeof(TXT[0])); i++) text(tx, y0 + lh * (float)i, 0.55f, 200, 200, 200, TXT[i]);
+    for (i = 0; i < 2; i++) {
+        e = sput(line, i ? "POINT 2   " : "POINT 1   ");
+        e = pct_put(e, i ? c.x2 : c.x1); e = sput(e, " TIME  "); e = pct_put(e, i ? c.y2 : c.y1);
+        sput(e, ed.track == TR_CAM ? " DISTANCE" : " VALUE");
+        text(tx, y0 + lh * (11.0f + (float)i), 0.55f, i == g_cv.sel ? 255 : 170, i == g_cv.sel ? 210 : 170, i == g_cv.sel ? 60 : 170, line);
+    }
+    rect(x0, y0, x1, y1, 22, 22, 22, 235);                                  /* plot: 0..100 % band lighter */
+    rect(x0, cv_Y(1.0f), x1, cv_Y(0.0f), 38, 38, 38, 235);
+    rect(x0, cv_Y(0.0f) - 1.0f, x1, cv_Y(0.0f) + 1.0f, 90, 90, 90, 255);
+    rect(x0, cv_Y(1.0f) - 1.0f, x1, cv_Y(1.0f) + 1.0f, 90, 90, 90, 255);
+    rect(cv_X(0.5f) - 0.5f, cv_Y(1.0f), cv_X(0.5f) + 0.5f, cv_Y(0.0f), 60, 60, 60, 255);
+    rect(x0, cv_Y(0.5f) - 0.5f, x1, cv_Y(0.5f) + 0.5f, 60, 60, 60, 255);
+    text(x0 - g_w * 0.028f, cv_Y(1.0f) - g_h * 0.01f, 0.5f, 150, 150, 150, "100%");
+    text(x0 - g_w * 0.020f, cv_Y(0.0f) - g_h * 0.01f, 0.5f, 150, 150, 150, "0%");
+    for (i = 0; i < 24; i++) {                                              /* handle lines (dotted) */
+        float u = ((float)i + 0.5f) / 24.0f;
+        float ax = cv_X(c.x1 * u), ay = cv_Y(c.y1 * u), bx = cv_X(1.0f + (c.x2 - 1.0f) * u), by = cv_Y(1.0f + (c.y2 - 1.0f) * u);
+        rect(ax - 1.0f, ay - 1.0f, ax + 1.0f, ay + 1.0f, 140, 140, 140, 255);
+        rect(bx - 1.0f, by - 1.0f, bx + 1.0f, by + 1.0f, 140, 140, 140, 255);
+    }
+    t = playback_t();
+    if (fb > fa && t >= (float)fa && t <= (float)fb) {                     /* the frame on screen */
+        float px = cv_X((t - (float)fa) / (float)(fb - fa));
+        rect(px - 1.0f, y0, px + 1.0f, y1, 230, 70, 70, 255);
+    }
+    for (i = 0; i < n; i++) {                                               /* the curve: one column per step */
+        float ya = cv_Y(curve_y(&c, (float)i / (float)n)), yb = cv_Y(curve_y(&c, (float)(i + 1) / (float)n));
+        float lo = ya < yb ? ya : yb, hi = ya < yb ? yb : ya;
+        rect(cv_X((float)i / (float)n), lo - 1.5f, cv_X((float)(i + 1) / (float)n), hi + 1.5f, 110, 160, 255, 255);
+    }
+    for (i = 0; i < 2; i++) {                                               /* the two points */
+        float px = cv_X(i ? c.x2 : c.x1), py = cv_Y(i ? c.y2 : c.y1), r = g_h * 0.008f;
+        if (i == g_cv.sel) rect(px - r - 2.0f, py - r - 2.0f, px + r + 2.0f, py + r + 2.0f, 0, 0, 0, 255);
+        rect(px - r, py - r, px + r, py + r, i == g_cv.sel ? 255 : 230, i == g_cv.sel ? 210 : 230, i == g_cv.sel ? 60 : 230, 255);
+    }
+    rect(g_cv.cx - 4.0f, g_cv.cy - 4.0f, g_cv.cx + 4.0f, g_cv.cy + 4.0f, 0, 0, 0, 255);   /* mouse cursor */
+    rect(g_cv.cx - 2.5f, g_cv.cy - 2.5f, g_cv.cx + 2.5f, g_cv.cy + 2.5f, 255, 255, 255, 255);
 }
 
 static void draw_editor_hud(void)
@@ -4332,6 +4641,7 @@ static void draw_editor_hud(void)
         if (!eval_path((float)f, &pp)) e = sput(e, "   NO MAIN HERE: ADD A CAMERA KEY");
     }
     if (g_mus.on && g_mus.muted) e = sput(e, "   MUTED");
+    if (g_cv.open) e = sput(e, "   CURVE");
     if (ed.dirty) sput(e, "   * UNSAVED");
     text(g_w * 0.05f, top + g_h * 0.012f * K, 0.9f, 255, 255, 255, line);
 
@@ -4408,6 +4718,7 @@ static void draw_editor_hud(void)
         rect(ox - 9.0f, ty, ox, ty + g_h * 0.006f, 240, 70, 70, 255);
     }
     rect(cx - 1.5f, ly - g_h * 0.006f, cx + 1.5f, y1 + g_h * 0.006f, 255, 255, 255, 255);   /* playhead */
+    draw_curve();
 }
 
 static char *date_put(char *d, const u32 *ft)     /* yyyy-mm-dd hh:mm local time */
