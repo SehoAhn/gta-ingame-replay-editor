@@ -4,3 +4,4 @@ vc/native/obj/
 *.bak
 .gitkeep
 sa/native/obj/
+*.zip

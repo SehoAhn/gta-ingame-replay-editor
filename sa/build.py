@@ -186,6 +186,32 @@ def install(out_cleo, built, data, fresh_ini):
                     fh.write("\n" + sec)
 
 
+def make_zip():
+    """<repo>/SA_ReplayEditor_mod_<version>.zip: everything in dist/CLEO (the files and
+    the empty Looks/SUBn folders, without the CLEO folder itself); its older versions there are removed"""
+    import re, zipfile
+    src = open(os.path.join(HERE, "native", "replayeditor.c"), encoding="latin-1").read()
+    ver = re.search(r'#define RE_VERSION "([^"]+)"', src).group(1)
+    name = "SA_ReplayEditor_mod_%s.zip" % ver
+    root = os.path.dirname(HERE)                                   # the repository folder
+    for d, pat in ((root, "SA_ReplayEditor_mod_"), (DIST_CLEO, "")):     # older versions (and zips left in dist)
+        for f in os.listdir(d):
+            if f.lower().endswith(".zip") and f.startswith(pat):
+                os.remove(os.path.join(d, f))
+    out = os.path.join(root, name)
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for root, dirs, fnames in os.walk(DIST_CLEO):
+            dirs.sort()
+            rel = os.path.relpath(root, DIST_CLEO).replace(os.sep, "/")
+            if rel != ".":
+                z.write(root, rel + "/")
+            for f in sorted(fnames):
+                if f.lower().endswith(".zip") or f == ".gitkeep":
+                    continue
+                z.write(os.path.join(root, f), f if rel == "." else rel + "/" + f)
+    return out
+
+
 def main():
     built = build_native()
     data = build_script()
@@ -193,6 +219,7 @@ def main():
     install(DIST_CLEO, built, data, True)                          # dist: default INI
     print("ReplayEditor.cs %d bytes" % len(data))
     print("dist: %s" % DIST_CLEO)
+    print("zip: %s" % make_zip())
 
 
 if __name__ == "__main__":
