@@ -1799,6 +1799,35 @@ exit_ed()
 if status_line(): exit_ed()
 FS.pop(("docs", "badcurve.edit.prj"))
 
+# ---------------- many files: the newest are listed, .rep files never push the .prj out ----------
+import time as _time
+for _ in range(10): frame()
+NOLD = 2100
+for _i in range(NOLD):                                     # older than every other file, first by name
+    FS[("docs", "aold%04d.rep" % _i)] = bytearray(b"x"); FTIME[("docs", "aold%04d.rep" % _i)] = 1 + _i % 700
+def _listed(k): return k[0] == "docs" and k[1].lower().endswith((".rep", ".prj"))
+NALL = len([k for k in FS if _listed(k)])
+NPRJ = len([k for k in FS if k[0] == "docs" and k[1].lower().endswith(".prj")])
+NEWEST = max((k for k in FS if _listed(k)), key=lambda k: FTIME.get(k, 0))[1]
+_t0 = _time.time()
+frame([0x75]); frame(); frame([0x0D]); frame()
+_dt = _time.time() - _t0
+names = list_names()
+cnt = [t for t in state["text"] if "SHOWING THE NEWEST" in t]
+check(names and names[0] == NEWEST and cnt and cnt[0].endswith("SHOWING THE NEWEST 2000 OF %d FILES" % NALL),
+      "%d files in the folder: the newest listed first (%s), %s (opened in %.1f s emulated)" % (NALL, names[:1], cnt, _dt))
+check("UP/DOWN/PGUP/PGDN SELECT   ENTER OPEN" in state["text"] and any(t.startswith("F FIND   R RENAME") for t in state["text"]),
+      "footer: count line, then SELECT + ENTER OPEN, then the other keys")
+frame([ord('F')]); frame(); typ(".edit."); frame()
+fl = [t for t in state["text"] if t.startswith("FIND: ")]
+check(fl and fl[0].endswith("%d / 2000 FILES (THE NEWEST OF %d)" % (NPRJ, NALL)) and NPRJ > 0,
+      "FIND .edit.: all %d projects are listed although %d old .rep files fill the rest: %s" % (NPRJ, NOLD, fl))
+frame([0x1B]); frame(); frame([0x08]); frame(); frame([0x75]); frame()
+for _i in range(NOLD): FS.pop(("docs", "aold%04d.rep" % _i)); FTIME.pop(("docs", "aold%04d.rep" % _i), None)
+frame([0x75]); frame(); frame([0x0D]); frame()
+check(not [t for t in state["text"] if "SHOWING THE NEWEST" in t], "fewer files again: no 'SHOWING THE NEWEST' line")
+frame([0x08]); frame(); frame([0x75]); frame()
+
 # ---------------- game exit with the editor open ---------------------------------
 for _ in range(10): frame()
 open_from_menu(0, "replay.rep")

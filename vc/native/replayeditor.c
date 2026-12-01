@@ -3222,7 +3222,7 @@ static void shift_sub(int k, int ms)
 static int sub_step(void) { int d = mnf > 1 ? (int)(mt[mnf - 1] - mt[0]) / (mnf - 1) : 33; return d > 0 ? d : 33; }
 
 /* ------------------------------------------------------------------ menu */
-#define MAXFILES 160
+#define MAXFILES 2000                  /* listed files (~280 B each); more in the folder: the newest are kept */
 #define MENU_ROWS 12
 #define TI_MAX 100                     /* FIND / RENAME text length */
 typedef struct {
@@ -3234,7 +3234,9 @@ typedef struct {
     char src[64];                      /* .prj: its source replay (display copy) */
 } FileEnt;
 static FileEnt files[MAXFILES];
-static int nfiles;
+static int nfiles;                     /* kept in files[] (folder order) */
+static int nfound;                     /* matching files in the folder (> nfiles: only the newest kept) */
+static short ford[MAXFILES];           /* files[] indices, newest first */
 
 static struct {
     int open, page, sel, top, mode;    /* page 0: OPEN/PLAY/DELETE, 1: file list; mode 0 edit 1 play 2 delete 3 sub (editor) */
@@ -3253,57 +3255,93 @@ static int nvis;
 #define MENU_ITEMS 3
 #define RE_VERSION "v1.05"                 /* shown at the right end of the F6 panel header */
 
+static int newer_ft(const u32 *a, const u32 *b) { return a[1] != b[1] ? a[1] > b[1] : a[0] > b[0]; }
+static int newer(const FileEnt *a, const FileEnt *b) { return newer_ft(a->ft, b->ft); }
+
+/* the whole folder is read; with files[] full a newer file takes the place
+   of the oldest one kept (so .rep files never push the .prj out and the
+   newest are always listed). .prj headers are read later, for the kept ones. */
 static void scan(const char *pattern, const char *ext, int prj)
 {
     static u8 fd[320];                 /* WIN32_FIND_DATAA */
-    static PrjHdr h;
     void *fh;
-    u32 rsz;
+    int old = -1, i;
     if (!pFindFirstFileA) return;
     fh = pFindFirstFileA(pattern, fd);
     if (fh == (void *)-1 || !fh) return;
     do {
         const char *nm = (const char *)(fd + 44);
+        const u32 *ft = (const u32 *)(fd + 20);
         FileEnt *f;
-        if (nfiles >= MAXFILES) break;
         if (*(u32 *)fd & 0x10) continue;                         /* directory */
         if (slen(nm) >= (int)sizeof(f->name) || !ends_with(nm, ext)) continue;
-        f = &files[nfiles++];
+        nfound++;
+        if (nfiles < MAXFILES) f = &files[nfiles++];
+        else {
+            if (old < 0)                                         /* the oldest kept (found again after a swap) */
+                for (old = 0, i = 1; i < nfiles; i++) if (newer(&files[old], &files[i])) old = i;
+            if (!newer_ft(ft, files[old].ft)) continue;
+            f = &files[old];
+            old = -1;
+        }
         scopy(f->name, nm, sizeof(f->name));
-        f->ft[0] = *(u32 *)(fd + 20); f->ft[1] = *(u32 *)(fd + 24);
+        f->ft[0] = ft[0]; f->ft[1] = ft[1];
         f->size = *(u32 *)(fd + 32);
         f->prj = (u8)prj; f->prj_ok = 0; f->nkf = 0; f->src[0] = 0; f->embedded = 0;
-        if (prj && read_prj(nm, &h, 0, &rsz, 0)) {
-            f->prj_ok = 1; f->nkf = (short)h.nkf; f->embedded = rsz != 0;
-            scopy(f->src, h.src, sizeof(f->src));
-        }
     } while (pFindNextFileA(fh, fd));
     pFindClose(fh);
 }
 
-static int newer(const FileEnt *a, const FileEnt *b)
+/* ford[a] before ford[b]: newer first, same time -> folder order */
+static int ford_before(int a, int b)
 {
-    return a->ft[1] != b->ft[1] ? a->ft[1] > b->ft[1] : a->ft[0] > b->ft[0];
+    const FileEnt *x = &files[a], *y = &files[b];
+    if (x->ft[0] != y->ft[0] || x->ft[1] != y->ft[1]) return newer(x, y);
+    return a < b;
+}
+static void ford_sift(int r, int n)
+{
+    short t = ford[r];
+    for (;;) {
+        int c = 2 * r + 1;
+        if (c >= n) break;
+        if (c + 1 < n && ford_before(ford[c], ford[c + 1])) c++;   /* max-heap of "later in the list" */
+        if (!ford_before(t, ford[c])) break;
+        ford[r] = ford[c]; r = c;
+    }
+    ford[r] = t;
+}
+static void ford_sort(void)                       /* heap sort: n log n, no copies of the 280-byte entries */
+{
+    int i;
+    short t;
+    for (i = 0; i < nfiles; i++) ford[i] = (short)i;
+    for (i = nfiles / 2 - 1; i >= 0; i--) ford_sift(i, nfiles);
+    for (i = nfiles - 1; i > 0; i--) { t = ford[0]; ford[0] = ford[i]; ford[i] = t; ford_sift(0, i); }
 }
 
 static void build_vis(const char *keep);
 static void list_files(int which)          /* 0 all, 1 .prj only, 2 .rep only, 3 .mp3 */
 {
-    static FileEnt tmp;
-    int i, j;
-    nfiles = 0;
+    static PrjHdr h;
+    u32 rsz;
+    int i;
+    nfiles = nfound = 0;
     cwd_docs();
     if (which == 3) scan("*.mp3", ".mp3", 0);
     else {
         if (which != 1) scan("*.rep", ".rep", 0);
         if (which != 2) scan("*.prj", ".prj", 1);
     }
-    cwd_game();
-    for (i = 1; i < nfiles; i++) {                               /* newest first */
-        tmp = files[i];
-        for (j = i; j > 0 && newer(&tmp, &files[j - 1]); j--) files[j] = files[j - 1];
-        files[j] = tmp;
+    for (i = 0; i < nfiles; i++) {                               /* .prj headers of the kept ones */
+        FileEnt *f = &files[i];
+        if (f->prj && read_prj(f->name, &h, 0, &rsz, 0)) {
+            f->prj_ok = 1; f->nkf = (short)h.nkf; f->embedded = rsz != 0;
+            scopy(f->src, h.src, sizeof(f->src));
+        }
     }
+    cwd_game();
+    ford_sort();                                                 /* newest first */
     build_vis(0);
 }
 
@@ -3330,7 +3368,7 @@ static void build_vis(const char *keep)
 {
     int i, found = 0;
     nvis = 0;
-    for (i = 0; i < nfiles; i++) if (has_ci(files[i].name, menu.find)) vis[nvis++] = (short)i;
+    for (i = 0; i < nfiles; i++) if (has_ci(files[ford[i]].name, menu.find)) vis[nvis++] = ford[i];
     if (keep) {
         for (i = 0; i < nvis; i++) if (same(files[vis[i]].name, keep)) { menu.sel = i; found = 1; break; }
         if (!found) { menu.sel = 0; menu.top = 0; }
@@ -4755,7 +4793,7 @@ static void draw_menu(void)
         text(x0 + g_w * 0.025f * K, y0 + lh * (1.9f + MENU_ITEMS * 1.1f), 0.65f, 170, 170, 170, line);
         return;
     }
-    y1 = y0 + lh * (MENU_ROWS + 5.7f);
+    y1 = y0 + lh * (MENU_ROWS + 6.6f);
     rect(x0, y0, x1, y1, 0, 0, 0, 205);
     rect(x0, y0, x0 + g_w * 0.004f, y1, 235, 125, 40, 240);
     {
@@ -4788,24 +4826,28 @@ static void draw_menu(void)
     if (menu.finding || menu.find[0]) {                             /* FIND line */
         e = sput(line, "FIND: ");
         e = menu.finding ? ti_put(e, menu.find, 40) : dput(e, menu.find, 40);
-        e = sput(e, "     "); e = iput(e, nvis, 0); e = sput(e, " / "); e = iput(e, nfiles, 0); sput(e, " FILES");
+        e = sput(e, "     "); e = iput(e, nvis, 0); e = sput(e, " / "); e = iput(e, nfiles, 0); e = sput(e, " FILES");
+        if (nfound > nfiles) { e = sput(e, " (THE NEWEST OF "); e = iput(e, nfound, 0); sput(e, ")"); }
         text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 2.2f), 0.65f, 255, 210, 120, line);
-    } else if (nfiles > MENU_ROWS) {                                /* file count line */
+    } else if (nfiles > MENU_ROWS || nfound > nfiles) {              /* file count line */
         e = iput(line, menu.top + 1, 0); *e++ = '-'; e = iput(e, menu.top + MENU_ROWS < nfiles ? menu.top + MENU_ROWS : nfiles, 0);
-        e = sput(e, " / "); iput(e, nfiles, 0);
+        e = sput(e, " / "); e = iput(e, nfiles, 0);
+        if (nfound > nfiles) {                                      /* too many: only the newest listed */
+            e = sput(e, "     SHOWING THE NEWEST "); e = iput(e, nfiles, 0); e = sput(e, " OF "); e = iput(e, nfound, 0); sput(e, " FILES");
+        }
         text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 2.2f), 0.65f, 170, 170, 170, line);
     }
+    /* key lines under the count line: select + Enter, then the other keys */
+    e = sput(line, "UP/DOWN/PGUP/PGDN SELECT   ");
+    sput(e, menu.finding ? "ENTER DONE" : menu.mode == 3 ? "ENTER: USE THIS REPLAY" : menu.mode == 2 ? "ENTER DELETE" : "ENTER OPEN");
+    text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 3.1f), 0.65f, 170, 170, 170, line);
     if (menu.finding)
-        kput(line, "TYPE TO FIND     UP/DOWN/PGUP/PGDN SELECT     ENTER DONE     ESC CLEAR");
+        kput(line, "TYPE TO FIND     ESC CLEAR");
     else if (menu.mode == 3)
-        kput(line, menu.find[0] ? "UP/DOWN/PGUP/PGDN SELECT   ENTER: USE THIS REPLAY   F FIND   BACKSPACE CLEAR FIND   \1 CANCEL"
-                                : "UP/DOWN/PGUP/PGDN SELECT   ENTER: USE THIS REPLAY   F FIND   BACKSPACE / \1 CANCEL");
-    else {
-        e = sput(line, "UP/DOWN/PGUP/PGDN SELECT   ");
-        e = sput(e, menu.mode == 2 ? "ENTER DELETE" : "ENTER OPEN");
-        kput(e, menu.find[0] ? "   F FIND   R RENAME   BACKSPACE CLEAR FIND   \1 CLOSE" : "   F FIND   R RENAME   BACKSPACE BACK   \1 CLOSE");
-    }
-    text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 3.1f), 0.65f, 170, 170, 170, line);   /* key line below it */
+        kput(line, menu.find[0] ? "F FIND   BACKSPACE CLEAR FIND   \1 CANCEL" : "F FIND   BACKSPACE / \1 CANCEL");
+    else
+        kput(line, menu.find[0] ? "F FIND   R RENAME   BACKSPACE CLEAR FIND   \1 CLOSE" : "F FIND   R RENAME   BACKSPACE BACK   \1 CLOSE");
+    text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 4.0f), 0.65f, 170, 170, 170, line);
     if (menu.renaming) {                                            /* RENAME box over the list */
         float bx0 = g_w * (0.5f - 0.34f * K), bx1 = g_w * (0.5f + 0.34f * K);
         float by0 = y0 + lh * 4.0f, by1 = by0 + lh * 6.0f;
@@ -4820,7 +4862,7 @@ static void draw_menu(void)
         text(bx0 + g_w * 0.020f * K, by0 + lh * 4.8f, 0.7f, 200, 200, 200, "ENTER: RENAME     ESC: CANCEL");
     }
     if ((int)(menu.note_until - now_ms()) > 0 && (int)(menu.confirm_until - now_ms()) <= 0)
-        text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 4.1f), 0.7f, 120, 230, 120, menu.note);
+        text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 5.0f), 0.7f, 120, 230, 120, menu.note);
     if (menu.mode == 3) return;
     if (menu.mode == 2) {
         if (menu.del_confirm && menu.sel < nvis) {                 /* confirm box over the list */
@@ -4836,11 +4878,11 @@ static void draw_menu(void)
         return;
     }
     if ((int)(menu.confirm_until - now_ms()) > 0)
-        text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 4.1f), 0.7f, 255, 90, 90,
+        text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 5.0f), 0.7f, 255, 90, 90,
              "MISSION IN PROGRESS - A REPLAY MAY BREAK IT.   PRESS ENTER AGAIN TO LOAD ANYWAY");
     else if ((int)(menu.note_until - now_ms()) > 0) ;
     else if (on_mission())
-        text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 4.1f), 0.7f, 255, 170, 90,
+        text(x0 + g_w * 0.025f * K, y0 + lh * (MENU_ROWS + 5.0f), 0.7f, 255, 170, 90,
              "WARNING: A MISSION IS IN PROGRESS - LOADING A REPLAY MAY BREAK IT");
 }
 

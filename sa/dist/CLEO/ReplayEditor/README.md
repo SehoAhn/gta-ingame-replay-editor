@@ -308,6 +308,8 @@ recorded player is in a vehicle.
 ## Notes
 
 - Opening a replay file overwrites the gameplay recorded so far (for F1), just like stock F3.
+- The file lists show up to 2000 files, always the newest ones (.rep and .prj together). With more files in the user
+  folder the list says `SHOWING THE NEWEST 2000 OF n FILES`; FIND (F) searches the listed files.
 - You can open a replay during a mission, but only after a warning and a second Enter press.
   The game state is restored when the replay ends, but mission scripts may break.
 - Large replays with more than 8 buffers saved by mods that make the replay longer can also be opened and played.
