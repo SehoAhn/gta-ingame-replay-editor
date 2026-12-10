@@ -1188,6 +1188,9 @@ static struct {
 } ed;
 
 static TimeFn pTimeGetTime;
+/* playback speed scale set by another mod (RE_SetSpeedScale, e.g. a slow-motion effect):
+   multiplies the speed of smooth playback, 1 = normal */
+static float g_ext_scale = 1.0f;
 static u8 key_now[256], key_prev[256];
 static int key_hold[256];
 
@@ -4192,7 +4195,8 @@ static void mus_tick(void)
     int want, target, d;
     mw.beat = now_ms();
     mw.gain = g_mus.muted ? 0 : g_mus.vol * 256 / 100;
-    want = g_mus.ok && ed.active && !ed.viewer && !ed.paused && ed.speed == 2 && !menu.open && G8(A_MODE) == 1;
+    want = g_mus.ok && ed.active && !ed.viewer && !ed.paused && ed.speed == 2 && !menu.open && G8(A_MODE) == 1
+        && g_ext_scale == 1.0f;            /* silent while another mod scales the speed */
     if (!want) { if (mw_cmd_play) mus_send(0, 0); }
     else {
         target = (int)((float)(mus_T() - g_mus.off) * (float)g_mus.hz / 1000.0f);
@@ -4570,6 +4574,22 @@ static void smooth_to(float clk)
     editor_camera();
 }
 
+/* API for other mods (GetProcAddress on ReplayEditor.dll) ---------------------------
+   RE_SetSpeedScale(s): smooth playback runs at s times its speed (0.01 - 4, 1 = normal;
+     other values reset it to 1). The music of the editor is silent while s != 1.
+   RE_IsPlaybackTimed(): 1 while the editor or the PLAY of a project times the playback
+     on its own clock (and applies the scale); 0 while the game plays one recorded frame
+     per game frame, as with a plain .rep. */
+__declspec(dllexport) void __cdecl RE_SetSpeedScale(float s)
+{
+    g_ext_scale = s >= 0.01f && s <= 4.0f ? s : 1.0f;
+}
+
+__declspec(dllexport) int __cdecl RE_IsPlaybackTimed(void)
+{
+    return g_installed && ed.active && g_smooth && G8(A_MODE) == 1;
+}
+
 static void __cdecl hk_playback(void)
 {
     int c, i;
@@ -4592,7 +4612,7 @@ static void __cdecl hk_playback(void)
         u32 now = now_ms();
         float dtm = (float)(int)(now - sm_last);
         sm_last = now;
-        sm_clk += fclamp(dtm, 0.0f, 100.0f) * SPEED_F[ed.speed];
+        sm_clk += fclamp(dtm, 0.0f, 100.0f) * SPEED_F[ed.speed] * g_ext_scale;
         smooth_to(sm_clk);
         if (g_diag_frames > 0) { if (!g_players_ok) find_players(); diag_players(); }
         return;
