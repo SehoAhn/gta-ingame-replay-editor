@@ -323,6 +323,21 @@ recorded player is in a vehicle.
 - When opening a project, the mod briefly creates `ReplayEditor.tmp` in the user folder and deletes it right away.
 - File names with non-ASCII characters show as `?` in the list because the game font has no such glyphs (opening/playing works normally).
 
+## API for other mods
+
+`ReplayEditor.dll` exports two functions for mods that change the playback speed (for example a
+slow-motion effect). Find them with `GetModuleHandleA("ReplayEditor.dll")` and `GetProcAddress`;
+both are `__cdecl`. The DLL is loaded when the CLEO script starts, so look for it once a replay
+is playing rather than when your mod loads.
+
+| Function | |
+|---|---|
+| `void RE_SetSpeedScale(float scale)` | Smooth playback (the editor and PLAY of a `.prj`) runs at `scale` times its speed, on top of the editor's own speed (1 – 5). 0.01 – 4; any other value resets it to 1 (normal). It stays set until changed, so set it back to 1 when you are done. |
+| `int RE_IsPlaybackTimed(void)` | 1 while the editor or PLAY of a `.prj` times the playback on its own clock (with `SMOOTH=1`); the scale above applies then. 0 while the game plays one recorded frame per game frame (PLAY of a `.rep`, F1 / F3, or `SMOOTH=0`); the scale has no effect then and your mod has to slow the playback itself. |
+
+While the scale is not 1, the editor's music is silent (it would no longer match the picture).
+Without a mod calling these functions nothing changes.
+
 ## Build (development)
 
 `build.py` — MSVC 14.29 (freestanding DLL without the Windows SDK); copies the output to the `CLEO` folder.
