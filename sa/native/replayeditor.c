@@ -1298,6 +1298,7 @@ static void call_playback(void)
 }
 
 static void window_goto(int f);
+static void drop_stale(int s, u32 off);
 
 /* play frames until frame f has been processed (cur == f + 1) */
 static void seek(int f)
@@ -1316,6 +1317,7 @@ static void seek(int f)
     }
     if (cur_index() != f) {               /* not simply the next frame */
         s = fr_slot[f];
+        drop_stale(s, 0);
         G8(A_PB_SLOT) = (u8)s;
         G32(A_PB_OFF) = 0;
         GPTR(A_PB_BASE) = game_slot(s);
@@ -1997,6 +1999,7 @@ static void window_goto(int f)
     if (!was_at && (refilled || cur_index() != f)) {
         int g = f, i;
         while (g > w0 && lw_slot[g - 1] == lw_slot[f]) g--;
+        drop_stale(lw_slot[g], lw_off[g]);
         if (g < f) {
             G8(A_PB_SLOT) = lw_slot[g];
             G32(A_PB_OFF) = lw_off[g];
@@ -2056,6 +2059,65 @@ static void build_pool_maps(void)
     }
     map_pool(A_VEHPOOL_P, 0xA18, VEH_POOL, (int *)A_VEH_MAP, uv);
     map_pool(A_PEDPOOL_P, 0x7C4, PED_POOL, (int *)A_PED_MAP, up);
+}
+
+/* A jump skips the DELETED packets in between, and the game updates whatever
+   sits in an entity's pool slot without looking at its type. The recording uses
+   pool indices again for other vehicles: a TRAIN packet went into the car that
+   had the index before, and the game followed the car's boot angle as the
+   pointer to the next carriage (crash at 0x4FA5E1, train sound). So before the
+   playback jumps to the frame at slot s / off (the first frame of a slot: all
+   its entities are in it, peds with their PED_HEADER), everything that is not
+   in that frame or is another model there is deleted like DELETED_VEH / _PED
+   do (0x45FF90 / 0x45FF4B); the frame creates it anew. Player peds stay. */
+#define F_WORLD_REMOVE 0x563280            /* CWorld::Remove(entity) */
+#define ENT_MODEL      0x22                /* s16 */
+#define PED_VEHICLE    0x58C
+#define PED_TYPE       0x598               /* 0, 1 = players */
+#define TRAIN_PREV     0x5D0               /* linked carriages; TRAIN packet +0x40 / +0x44: index + 1, */
+#define TRAIN_NEXT     0x5D4               /* 0 = none (then the game leaves the old link) */
+typedef void (__fastcall *DelFn)(void *, void *, int);
+static u8 *ent_at(u32 pool_ptr_addr, int idx, int size);
+static void del_entity(u8 *e)
+{
+    ((P1Fn)F_WORLD_REMOVE)(e);
+    (*(DelFn **)e)[0](e, 0, 1);            /* deleting destructor */
+}
+static void drop_stale(int s, u32 off)
+{
+    static u8 *pv[256], *ph[256], pu[256];
+    const int *vm = (const int *)A_VEH_MAP, *pmap = (const int *)A_PED_MAP;
+    u8 *b = game_slot(s), *e, *q;
+    int i, k, whole = 0;
+    if (G8(A_MODE) != 1) return;
+    memset(pv, 0, sizeof(pv)); memset(ph, 0, sizeof(ph)); memset(pu, 0, sizeof(pu));
+    while (off < BUFSZ && b[off] && b[off] <= PKT_MAX) {
+        q = b + off;
+        if (is_veh(q[0])) pv[q[1]] = q;
+        else if (q[0] == 3) ph[q[1]] = q;
+        else if (q[0] == 4) pu[q[1]] = 1;
+        else if (q[0] == 8) { whole = 1; break; }
+        off += PKT_SIZE[q[0]];
+    }
+    if (!whole) return;
+    for (i = 0; i < PED_POOL; i++) {
+        if (!(e = ent_at(A_PEDPOOL_P, pmap[i], 0x7C4)) || *(u32 *)(e + PED_TYPE) <= 1) continue;
+        if (ph[i] ? *(short *)(ph[i] + 2) != *(short *)(e + ENT_MODEL) : !pu[i]) del_entity(e);
+    }
+    for (i = 0; i < VEH_POOL; i++) {
+        if (!(e = ent_at(A_VEHPOOL_P, vm[i], 0xA18))) continue;
+        if ((q = pv[i]) != 0) {
+            if (*(short *)(q + 0x1A) == *(short *)(e + ENT_MODEL)
+                && !(q[0] == 18 && ((!*(u32 *)(q + 0x40) && *(u32 *)(e + TRAIN_PREV))
+                                 || (!*(u32 *)(q + 0x44) && *(u32 *)(e + TRAIN_NEXT))))) continue;
+        } else {                           /* not there: unless a player without packets there sits in it */
+            u8 *p = 0;
+            for (k = 0; k < PED_POOL; k++)
+                if (!pu[k] && (p = ent_at(A_PEDPOOL_P, pmap[k], 0x7C4)) != 0 && *(u8 **)(p + PED_VEHICLE) == e) break;
+            if (k < PED_POOL) continue;
+        }
+        del_entity(e);
+    }
 }
 
 /* TriggerPlayback ends with TheCamera.Fade(0, 0) (black) and Fade(1.5, 1)

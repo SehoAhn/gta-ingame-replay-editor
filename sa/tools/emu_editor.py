@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from repparse import load  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DLL = os.path.join(HERE, "..", "native", "obj", "ReplayEditor.dll")   # freshly built
+DLL = os.environ.get("RE_DLL") or os.path.join(HERE, "..", "native", "obj", "ReplayEditor.dll")   # freshly built
 from repparse import SIZES, frames as _rframes  # noqa: E402
 
 MODE, BUFSTATUS, BUFFERS = 0xA43088, 0x97FB7C, 0x97FB88
@@ -84,7 +84,7 @@ for n, a in (("LookAround", 0x45D760), ("Display", 0x45C210),
              ("CamDerived", 0x5150E0), ("RwMatrixUpdate", 0x7F18A0),
              ("RwFrameUpd", 0x7F0910), ("RwFrameUpd2", 0x7F1170),
              ("SetDirDocs", 0x538860), ("SetDir", 0x5387D0), ("OpenWrite", 0x538910),
-             ("FileWrite", 0x538970), ("FileClose", 0x5389D0)):
+             ("FileWrite", 0x538970), ("FileClose", 0x5389D0), ("WorldRemove", 0x563280)):
     stub(n, a)
 STRW = 0x00211F00      # CFont::GetStringWidth stub: the hook stores the width, the code loads it
 stub("StrWidth", 0x71A0E0); uc.mem_write(0x71A0E0, bytes([0x90, 0xD9, 0x05]) + struct.pack("<I", STRW) + bytes([0xC3]))
@@ -207,6 +207,50 @@ LONG = len(FS[("docs", "replay.rep")]) > 8 + 8 * 100000      # > 8 buffers: wind
 def loaded_by(name):
     return (LONG and state.get("triggers", 0) > 0) or loaded["name"] == name
 
+# optional model of the game's entities (ENT["on"]): a packet creates the entity when its pool
+# slot is free, else it goes into whatever is there - "bad" collects packets for another model
+ENT = {"on": False, "bad": [], "dels": 0, "leak": []}
+ENT_VT, VOBJ, POBJ = 0x00387F00, 0x00600000, 0x00650000
+ENT_DELETE = stub("EntDelete")
+def ent_reset():
+    uc.mem_write(rd32(VEHPOOL + 4), b"\x80" * 110); uc.mem_write(rd32(PEDPOOL + 4), b"\x80" * 140)
+def ent_frame(pk):
+    vo, vf, po, pf = rd32(VEHPOOL), rd32(VEHPOOL + 4), rd32(PEDPOOL), rd32(PEDPOOL + 4)
+    s16 = lambda r, o: struct.unpack_from("<h", r, o)[0]
+    def new(a, size, flag, model):
+        uc.mem_write(a, bytes(size)); wr32(a, ENT_VT); uc.mem_write(a + 0x22, struct.pack("<h", model)); wr8(flag, 0)
+    seen = set()
+    for r in pk:
+        t = r[0]
+        if t in (1, 2, 15, 16, 17, 18):
+            i = rd32(0x97F680 + 4 * r[1]); a = vo + i * 0xA18; seen.add(i)
+            if rd8(vf + i) & 0x80: new(a, 0xA18, vf + i, s16(r, 0x1A))
+            elif s16(bytes(uc.mem_read(a + 0x22, 2)), 0) != s16(r, 0x1A): ENT["bad"].append((t, r[1], s16(r, 0x1A)))
+            if t == 18:                                # 0x45CDB0: only links that are not 0
+                for o, fo in ((0x40, 0x5D0), (0x44, 0x5D4)):
+                    l = struct.unpack_from("<I", r, o)[0]
+                    if l:
+                        j = rd32(0x97F67C + 4 * l)
+                        wr32(a + fo, 0 if rd8(vf + j) & 0x80 else vo + j * 0xA18)
+        elif t == 3:
+            i = rd32(0x97F838 + 4 * r[1]); a = po + i * 0x7C4
+            if rd8(pf + i) & 0x80: new(a, 0x7C4, pf + i, s16(r, 2)); wr32(a + 0x598, r[4])
+            elif s16(bytes(uc.mem_read(a + 0x22, 2)), 0) != s16(r, 2): ENT["bad"].append((t, r[1], s16(r, 2)))
+        elif t == 4:
+            i = rd32(0x97F838 + 4 * r[1])
+            if rd8(pf + i) & 0x80: ENT["bad"].append((t, r[1], "no ped"))
+        elif t == 13 or t == 14:
+            i = rd32((0x97F680 if t == 13 else 0x97F838) + 4 * s16(r, 2))
+            if i < 140: wr8((vf if t == 13 else pf) + i, 0x80)
+    ENT["leak"] = [i for i in range(110) if not rd8(vf + i) & 0x80 and i not in seen]
+def ent_free(a):
+    for pool, size, n in ((VEHPOOL, 0xA18, 110), (PEDPOOL, 0x7C4, 140)):
+        i, m = divmod(a - rd32(pool), size)
+        if m == 0 and 0 <= i < n:
+            wr8(rd32(pool + 4) + i, 0x80); ENT["dels"] += 1
+            return
+    ENT["bad"].append(("delete", hex(a)))
+
 VLIVE = {}          # vehicle index -> last play count with a packet (DELETED_VEH removes)
 def interp(addr):
     """PlayBackThisFrameInterpolation 0x45F380 on the address {off, base, slot}
@@ -214,6 +258,7 @@ def interp(addr):
     ENDOFFRAME. Returns (end reached, the frame's TIMER)."""
     off, slot, base = rd32(addr), rd8(addr + 8), rd32(addr + 4)
     tm = None
+    pk = []
     b = bytes(uc.mem_read(base, 100000))
     while True:
         t = b[off] if off < 100000 else 0
@@ -229,9 +274,11 @@ def interp(addr):
         if t == 9 and tm is None: tm = struct.unpack_from("<I", b, off + 4)[0]
         if t in (1, 2, 15, 16, 17, 18): VLIVE[b[off + 1]] = state["plays"]       # the game's vehicles
         elif t == 13: VLIVE.pop(struct.unpack_from("<h", b, off + 2)[0], None)
+        pk.append(b[off:off + SIZES[t]])
         off += SIZES[t]
         if t == 8:
             break
+    if ENT["on"]: ent_frame(pk)
     wr32(addr, off); wr32(addr + 4, BUFFERS + slot * 100000); wr8(addr + 8, slot)
     return False, tm
 
@@ -429,6 +476,7 @@ def on_code(u, addr, size, _):
     elif name == "StdCam":   # game: playback + player in a vehicle + look-around idle -> 1
         ret = 1 if rd8(MODE) != 1 or rd32(0x97FAD0) == 0 else 0
     elif name == "PlayFromHD": play_from_hd()
+    elif name == "EntDelete": ent_free(u.reg_read(UC_X86_REG_ECX)); pop = 4
     elif name == "Trigger":       # CReplay::TriggerPlayback: Mode 1, first slot after the status-2 one
         st = [rd8(BUFSTATUS + i) for i in range(8)]
         s2 = st.index(2); sl = (s2 + 1) & 7
@@ -2274,6 +2322,30 @@ for _i in range(NOLD): FS.pop(("docs", "aold%04d.rep" % _i)); FTIME.pop(("docs",
 frame([0x75]); frame(); frame([0x0D]); frame()
 check(not [t for t in state["text"] if "SHOWING THE NEWEST" in t], "fewer files again: no 'SHOWING THE NEWEST' line")
 frame([0x08]); frame(); frame([0x75]); frame()
+
+# ---------------- jumps and entities: the recording uses pool indices again -------------------
+# (a car, deleted, later a train with its index: a jump over the DELETED packet put the TRAIN
+#  packet into the car -> crash at 0x4FA5E1). Every kind of jump, without and with a sub.
+wr32(ENT_VT, ENT_DELETE)
+old_pools = [bytes(uc.mem_read(p, 8)) for p in (VEHPOOL, PEDPOOL)]
+wr32(VEHPOOL, VOBJ); wr32(PEDPOOL, POBJ)
+for with_sub in (0, 1):
+    ENT["on"] = False; ent_reset(); ENT.update(bad=[], dels=0)
+    for _ in range(5): frame()
+    ENT["on"] = True
+    open_from_menu(0, "replay.rep")
+    if with_sub: frame([ord('N')]); frame(); pick_rep("old.rep")
+    leaks = 0
+    for k in [0x23, 0x24, 0x23, 0x24] + [0x23] + [0x25] * 12 + [0x24] + [0x27] * 12:     # End / Home / Left / Right
+        frame([k]); frame(); leaks += bool(ENT["leak"])
+        if k in (0x25, 0x27):                                                              # Shift: 30 frames
+            for _ in range(3): frame([0x10, k]); frame(); leaks += bool(ENT["leak"])
+    check(not ENT["bad"] and not leaks, "jumps%s: no packet goes into another entity, none left over (%d deleted; bad %d %s, left over %d)"
+          % (" with SUB 1" if with_sub else "", ENT["dels"], len(ENT["bad"]), sorted(set(map(str, ENT["bad"])))[:6], leaks))
+    exit_ed()
+    if status_line(): exit_ed()                            # unsaved changes: F6 again
+ENT["on"] = False; ent_reset()
+for p, b in zip((VEHPOOL, PEDPOOL), old_pools): uc.mem_write(p, b)
 
 # ---------------- game exit with the editor open ---------------------------------
 for _ in range(10): frame()
