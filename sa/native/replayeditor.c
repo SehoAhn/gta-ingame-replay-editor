@@ -3496,7 +3496,7 @@ static struct {
 static short vis[MAXFILES];            /* the listed files (FIND filter): menu.sel / top index vis[] */
 static int nvis;
 #define MENU_ITEMS 3
-#define RE_VERSION "v1.05"                 /* shown at the right end of the F6 panel header */
+#define RE_VERSION "v1.05.1"               /* shown at the right end of the F6 panel header */
 
 static int newer_ft(const u32 *a, const u32 *b) { return a[1] != b[1] ? a[1] > b[1] : a[0] > b[0]; }
 static int newer(const FileEnt *a, const FileEnt *b) { return newer_ft(a->ft, b->ft); }
@@ -5267,7 +5267,7 @@ static void draw_menu(void)
         rect(x0, y0, x1, y1, 0, 0, 0, 200);
         rect(x0, y0, x0 + g_w * 0.004f, y1, 235, 125, 40, 240);
         text(x0 + g_w * 0.025f * K, y0 + lh * 0.4f, 1.0f, 235, 125, 40, "REPLAY EDITOR");
-        text(x1 - g_w * 0.045f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
+        text(x1 - g_w * 0.060f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
         for (i = 0; i < MENU_ITEMS; i++) {
             y = y0 + lh * (1.7f + i * 1.1f);
             if (menu.sel == i) rect(x0 + g_w * 0.015f * K, y - lh * 0.15f, x1 - g_w * 0.015f * K, y + lh * 0.95f, 235, 125, 40, 200);
@@ -5287,7 +5287,7 @@ static void draw_menu(void)
         else { t = sput(title3, g_pick_slot < g_nsub ? "REPLACE " : "ADD "); t = subname_put(t, g_pick_slot); sput(t, " - SELECT A .rep FILE"); }
     }
     text(x0 + g_w * 0.025f * K, y0 + lh * 0.4f, 1.0f, 235, 125, 40, TITLES[menu.mode]);
-    text(x1 - g_w * 0.045f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
+    text(x1 - g_w * 0.060f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
     if (nfiles == 0)
         text(x0 + g_w * 0.030f * K, y0 + lh * 1.8f, 0.8f, 255, 210, 120, menu.mode == 3 ? (g_pick_mus ? "NO .mp3 FILES IN THE USER FOLDER" : "NO .rep FILES IN THE USER FOLDER") : menu.mode == 2 ? "NO .prj FILES IN THE USER FOLDER"
              : "NO .rep OR .prj FILES IN THE USER FOLDER (F2 SAVES replay.rep THERE)");
