@@ -1,0 +1,14 @@
+- v1.05.1 (VC only, 2026/Dec/26):
+  · Fixed bug: a sub replay's player.txd (Looks\SUBn folder) was ignored and the main player's skin (player.bmp) was shown instead
+- v1.05.1 (SA only, 2026/Dec/17):
+  · Fixed bug: crash in the editor when jumping frame to a part of the replay where a train appears
+- v1.05 (2026/Dec/01):
+  · Added CUSTOM interpolation with a curve graph (V key)
+  · File list now shows up to 2000 files (was 160)
+- v1.04 (2026/Nov/30):
+  · SA version released – same features as Vice City, plus changing the player's clothes from another replay (G key)
+  · Music track (VC/SA): add an .mp3 from the user folder (U key)
+  · Fixed bug (VC): players hidden for a few seconds when a project with sub replays starts at its start mark
+- v1.03(2026/Nov/28): Added FIND (F key) and RENAME (R key) to the file list; LOOK AT / FOLLOW camera type can now target a sub replay's player (Shift+T key)
+- v1.02(2026/Nov/27): Added interpolation type (B key feature) - LINEAR, EASE IN, EASE OUT, EASE IN-OUT, CONSTANT SPEED
+- v1.01(2026/Nov/25): Initial release for VC version (which this video is using)
