@@ -84,6 +84,21 @@ for n, a in (("LookAround", 0x61E970), ("Display", 0x620BE0),
              ("SetDirDocs", 0x48E020), ("SetDir", 0x48E030), ("OpenWrite", 0x48DF70),
              ("FileWrite", 0x48DF30), ("FileClose", 0x48DEA0)):
     stub(n, a)
+# RenderWare calls of the Looks files (.txd / .dff / player.bmp)
+RWSTUBS = {"TxdMode": 0x63EFD0, "StreamOpen": 0x6459C0, "StreamFind": 0x64FAC0, "TxdRead": 0x61E710, "StreamClose": 0x6458F0,
+           "ImageRead": 0x657870, "ImageRFmt": 0x6602E0, "RasterCreate": 0x655490, "RasterSetImg": 0x6602B0,
+           "TexCreate": 0x64DE60, "TexDestroy": 0x64DEC0, "ImageDestroy": 0x6512B0, "AtomicDefault": 0x6405A0,
+           "ClumpAtomics": 0x640D00, "ClumpRead": 0x641A10, "ClumpDestroy": 0x640900, "TxdPush": 0x580AC0, "TxdPop": 0x580AA0,
+           "TxdSetCur": 0x580AD0, "RwTxdSetCur": 0x64E0E0}
+for n, a in RWSTUBS.items(): stub(n, a)
+MI_SETCLUMP = stub("MiSetClump")
+RW = {"calls": [], "drawn": [], "streams": []}
+# the game's code: player render callback + its material callback, RpGeometryForAllMaterials, RpMaterialSetTexture
+for a, code in ((0x581AE0, "a194ae94005385c08b5c24087412508b431868101b580050e893b10c0083c40c53e89aea0b0089d8595bc3"),
+                (0x581B10, "8b442408538b5c24085053e8703d0d0089d859595bc3"),
+                (0x64CC90, "535556578b7c241433f68b472485c0894424147e228b5c241c8b6c24188b4720538b04b050ffd583c40885c074098b442414463bf07ce68bc75f5e5d5bc3"),
+                (0x655890, "56578b7c241085ff7403ff47548b74240c8b0685c0740950e81386ffff83c404893e8bc65f5ec3")):
+    uc.mem_write(a, bytes.fromhex(code))
 ALLOCS = []             # VirtualAlloc: (address, size)
 WO = {}                 # fake waveOut: one device, plays in real (fake) time
 def wo_update():
@@ -293,6 +308,19 @@ def on_code(u, addr, size, _):
             uc.mem_write(d + 44, k[1][len(FINDDIR.get(h, "")):].encode("latin-1") + b"\0")
             ret = h if name == "FindFirstFileA" else 1
         pop = 8
+    elif name in RWSTUBS or name == "MiSetClump":
+        RW["calls"].append((name, arg(0)))
+        if name == "StreamOpen": RW["streams"].append(read_cstr(arg(2))); ret = 0x5700
+        elif name == "StreamFind": ret = 1
+        elif name == "TxdRead": ret = RW["txd"]
+        elif name == "ClumpRead": ret = RW["clump"]
+        elif name == "ImageRead": ret = 0x5800
+        elif name == "RasterCreate": ret = 0x5900
+        elif name == "TexCreate": ret = RW["bmptex"]
+        elif name == "AtomicDefault":            # what is drawn: the texture of every material
+            g = rd32(arg(0) + 0x18)
+            RW["drawn"].append([rd32(rd32(rd32(g + 0x20) + 4 * i)) for i in range(rd32(g + 0x24))]); ret = arg(0)
+        elif name == "MiSetClump": wr32(u.reg_read(UC_X86_REG_ECX) + 0x28, arg(0)); pop = 4
     elif name == "GetModuleFileNameA":
         nm = b"D:\\Games\\GTA VC\\gta-vc.exe\0"; uc.mem_write(arg(1), nm); ret, pop = len(nm) - 1, 12
     elif name == "GetPrivateProfileStringA":
@@ -1341,15 +1369,100 @@ exit_ed(); frame([0x75]); frame()
 del FS[("root", LOOKS + "carcols.dat")]
 for _ in range(10): frame()
 
+# ---------------- SUB 1 looks: skin of the sub player ---------------------------
+# order: SUB1\\player.bmp, SUB1\\player.txd, the main player's skin (Players[0].m_pSkinTexture)
+SK = 0x002A0000
+MAINSKIN, OLDSKIN, TX_PLAYER, TX_HEAD, TX_OTHER, BMPTEX, GAMETEX = [SK + 0x100 * i for i in range(7)]
+for t, nm in ((MAINSKIN, b""), (OLDSKIN, b"old"), (TX_PLAYER, b"player"), (TX_HEAD, b"head"), (BMPTEX, b""), (GAMETEX, b"Player")):
+    uc.mem_write(t, bytes(0x60)); uc.mem_write(t + 0x10, nm); wr32(t + 0x54, 5)
+TXD, MATS, GEO, MATLIST, POOL, FLAGS, PEDS = SK + 0x1000, SK + 0x1100, SK + 0x1200, SK + 0x1300, SK + 0x1400, SK + 0x1500, SK + 0x2000
+ring = [TXD + 8, TX_HEAD + 8, TX_PLAYER + 8]                # "player" is not the first texture of the .txd
+for a, b in zip(ring, ring[1:] + ring[:1]): wr32(a, b)
+RW.update(txd=TXD, bmptex=BMPTEX, clump=SK + 0x1600)
+NPED = 140
+wr32(POOL, PEDS); wr32(POOL + 4, FLAGS); wr32(POOL + 8, NPED); uc.mem_write(FLAGS, bytes(NPED))
+for i in range(NPED): wr32(PEDS + i * 0x6D8 + 0x4C, 0x5000000 + i)   # ped i -> its clump
+wr32(GEO + 0x20, MATLIST); wr32(GEO + 0x24, 3)                      # all peds share one geometry (no player.dff)
+for i in range(3): wr32(MATLIST + 4 * i, MATS + 0x20 * i)
+ATOM = SK + 0x1700
+wr32(ATOM + 0x18, GEO)
+def draw_peds(mats):
+    """render callback for the atomic of every ped: {drawn textures: [peds]}, materials left behind"""
+    out, left = {}, set()
+    pool0 = rd32(0x97F2AC); wr32(0x97F2AC, POOL)
+    for i in range(NPED):
+        for k, t in enumerate(mats): wr32(MATS + 0x20 * k, t)
+        wr32(ATOM + 0x3C, 0x5000000 + i); RW["drawn"].clear()
+        wr32(STACK + 4, ATOM); r = ret_call(0x581AE0)
+        assert r == ATOM and len(RW["drawn"]) == 1 and uc.reg_read(UC_X86_REG_ESP) == STACK + 4
+        out.setdefault(tuple(RW["drawn"][0]), []).append(i)
+        if len(set(RW["drawn"][0]) & {MAINSKIN}) == 0: left.add(tuple(rd32(MATS + 0x20 * k) for k in range(3)))
+    wr32(0x97F2AC, pool0)
+    return out, left
+def skin_session(files):
+    for f in files: FS[("root", LOOKS + f)] = bytearray(b"x"); touch(("root", LOOKS + f))
+    RW["calls"].clear(); RW["streams"].clear()
+    open_from_menu(0, "replay.rep")
+    frame([ord('N')]); frame(); pick_rep("old.rep")
+def skin_end(files):
+    exit_ed()
+    if status_line(): exit_ed()
+    for f in files: del FS[("root", LOOKS + f)]
+    for _ in range(10): frame()
+SUBTXD = (TX_PLAYER, TX_HEAD, TX_PLAYER)                    # by name; name lost (main skin) or no texture -> "player"
+check(rd8(0x581AE0) == 0xE9, "player render callback patched")
+wr32(0x94AE94, MAINSKIN)
+MIX = (GAMETEX, TX_HEAD, 0)
+skin_session(["player.txd"])
+check("LOOKS: player.txd" in hudline("START"), "status shows player.txd: %s" % hudline("START"))
+d, left = draw_peds(MIX)
+check(set(d) == {SUBTXD, (MAINSKIN,) * 3} and 1 <= len(d.get(SUBTXD, [])) < NPED // 2,
+      "Looks\\SUB1\\player.txd wins over the main player's player.bmp for the sub peds only: %s" % {tuple(map(hex, k)): len(v) for k, v in d.items()})
+check(left == {MIX}, "the shared materials get their textures back after the draw")
+subpeds = d.get(SUBTXD)
+d, left = draw_peds((MAINSKIN, OLDSKIN, MAINSKIN))          # drawn by the main player before: names lost
+check(d.get((TX_PLAYER,) * 3) == subpeds, "main skin already in the materials: the sub still gets 'player' of its .txd")
+wr32(0x94AE94, 0)
+d, left = draw_peds(MIX)
+check(d.get(SUBTXD) == subpeds and len(d.get(MIX, [])) == NPED - len(subpeds) and left == {MIX},
+      "no player.bmp in the game: sub with its .txd, main player with its own textures")
+wr32(0x94AE94, MAINSKIN)
+skin_end(["player.txd"])
+d, left = draw_peds(MIX)
+check(set(d) == {(MAINSKIN,) * 3}, "editor closed: everybody has the main skin")
+skin_session(["player.txd", "player.bmp"])
+d, left = draw_peds(MIX)
+check(d.get((BMPTEX,) * 3) == subpeds and left == {MIX}, "SUB1\\player.bmp + player.txd: the .bmp is used")
+skin_end(["player.txd", "player.bmp"])
+skin_session([])
+d, left = draw_peds(MIX)
+check(set(d) == {(MAINSKIN,) * 3}, "no skin files for the sub: main skin")
+skin_end([])
+# player.dff + player.txd: the copy of the model takes its textures from the sub's .txd
+MI, VT = SK + 0x1800, SK + 0x1D00
+uc.mem_write(MI, bytes(0x400)); wr32(MI, VT); uc.mem_write(MI + 4, b"player\0"); wr8(MI + 0x19, 7)
+wr32(VT + 0x24, MI_SETCLUMP)
+wr32(0x92D4C8, MI); wr8(0x94DDD8, 1)
+skin_session(["player.dff", "player.txd"])
+check(sorted(RW["streams"]) == [LOOKS + "player.dff", LOOKS + "player.txd"] and ("RwTxdSetCur", TXD) in RW["calls"]
+      and not [c for c in RW["calls"] if c[0] == "TxdSetCur"], "player.dff is read with the textures of SUB1\\player.txd: %s" % RW["streams"])
+skin_end(["player.dff", "player.txd"])
+check(("ClumpDestroy", RW["clump"]) in RW["calls"], "the model copy is destroyed when the editor closes")
+skin_session(["player.dff"])
+check([c for c in RW["calls"] if c[0] == "TxdSetCur"] and not [c for c in RW["calls"] if c[0] == "RwTxdSetCur"],
+      "player.dff alone: textures from the game's own .txd")
+skin_end(["player.dff"])
+wr32(0x92D4C8, 0); wr8(0x94DDD8, 0); wr32(0x94AE94, 0)
+
 # ---------------- DELETE PROJECT -----------------------------------------------
 for _ in range(10): frame()
 frame([0x75]); frame()
 check("DELETE PROJECT" in state["text"], "F6 menu has a third item DELETE PROJECT")
-check("v1.05" in state["text"], "F6 panel header shows v1.05")
+check("v1.05.1" in state["text"], "F6 panel header shows v1.05.1")
 frame([0x26]); frame()                                    # Up wraps to the third item
 frame([0x0D]); frame()
 names = list_names()
-check("v1.05" in state["text"], "file list header shows v1.05")
+check("v1.05.1" in state["text"], "file list header shows v1.05.1")
 check(any(t.startswith("DELETE PROJECT - SELECT") for t in state["text"]) and names and all(n.endswith(".prj") for n in names),
       "DELETE PROJECT lists only .prj files: %s" % names)
 idx = names.index("old.edit.prj")

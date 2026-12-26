@@ -451,6 +451,7 @@ typedef struct {
     u8 *skin;                              /* Looks\SUBn\player.bmp */
     u32 skin_size, skin_t0, skin_t1;
     int skin_on;
+    u8 *ptxd, *ptex;                       /* Looks\SUBn\player.txd and its skin texture ("player", else the first) */
     char looks[120];                       /* for the status line */
 } Sub;
 static Sub subs[MAXSUB];
@@ -2309,9 +2310,12 @@ static void exit_editor(void)
    Files in <game>\CLEO\ReplayEditor\Looks\SUB1\ apply to the sub replay's
    entities, read whenever a project with a sub is edited / played:
    - player.bmp: the player model's atomics are drawn by 0x581AE0, which sets
-     every material to Players[0].m_pSkinTexture (0x94AE94) first. Its first
-     instruction (mov eax,[0x94AE94], 5 bytes) is patched into a call that
-     returns the sub skin when the atomic belongs to a sub ped (clump = ped +0x4C).
+     every material to Players[0].m_pSkinTexture (0x94AE94, the main player's
+     player.bmp) first. Its first instruction (mov eax,[0x94AE94], 5 bytes) is
+     patched into a jump to skin_render, which draws the atomics of a sub ped
+     (clump = ped +0x4C) with the sub's own skin instead.
+   - player.txd: the same way, when the sub has no player.bmp (order: player.bmp
+     of the sub, player.txd of the sub, skin of the main player).
    - <model>.txd: loaded like CTxdStore::LoadTxd 0x580CD0 does. The render
      callback (atomic +0x48) of every atomic of the sub's vehicles / peds is
      wrapped: textures with the same name are swapped in for the draw and put
@@ -2376,47 +2380,6 @@ static u8 *ent_at(u32 pool_ptr_addr, int idx, int size)
     return (u8 *)pool[0] + idx * size;
 }
 
-static u32 __cdecl pick_skin(u8 *atomic)
-{
-    u32 main_skin = G32(A_SKIN_TEX);
-    int i, k;
-    if (!g_nsub || !ed.active || !atomic) return main_skin;
-    for (k = 0; k < g_nsub; k++) {
-        Sub *S = &subs[k];
-        if (!S->skin_on) continue;
-        for (i = 0; i < S->npslot; i++) {
-            u8 *ped = ent_at(A_PEDPOOL, S->pslot[i], 0x6D8);
-            if (ped && *(u32 *)(ped + 0x4C) == *(u32 *)(atomic + 0x3C)) return (u32)S->skin;
-        }
-    }
-    return main_skin;
-}
-
-/* replaces "mov eax, [A_SKIN_TEX]" at the start of the callback: [esp+8] = atomic */
-__declspec(naked) static void skin_stub(void)
-{
-    __asm {
-        push dword ptr [esp + 8]
-        call pick_skin
-        add esp, 4
-        ret
-    }
-}
-
-static void install_skin_patch(void)
-{
-    static const u8 ORIG[5] = { 0xA1, 0x94, 0xAE, 0x94, 0x00 };
-    u8 *p = (u8 *)SITE_SKIN_CB;
-    u32 old;
-    int i;
-    for (i = 0; i < 5; i++) if (p[i] != ORIG[i]) { logs("skin patch: unexpected bytes, skipped"); return; }
-    if (!pVirtualProtect(p, 5, 0x40, &old)) return;
-    p[0] = 0xE8;
-    *(int *)(p + 1) = (int)((u32)skin_stub - (SITE_SKIN_CB + 5));
-    pVirtualProtect(p, 5, old, &old);
-    logs("skin patch installed");
-}
-
 /* ---- atomic render callback wrapper (sub entities with .txd looks) */
 #define WRAPN 2048
 static u32 wr_atom[WRAPN], wr_cb[WRAPN];
@@ -2438,23 +2401,31 @@ static u8 *sub_clumps[256];                /* clumps of the sub entities this fr
 static u8 sub_clump_k[256];                /* ... and their sub */
 static int n_sub_clumps;
 static char dg_names[200];
-static u8 *__cdecl swap_cb(u8 *mat, void *data)
+/* texture of the sub's .txd files with the same name, 0 = none */
+static u8 *sub_tex(Sub *S, u8 *tex)
 {
-    u8 *tex = *(u8 **)mat;
-    Sub *S = &subs[(int)data];
     int i;
-    if (!tex || sw_n >= 96) return mat;
-    dg_mats++;
-    if (slen(dg_names) < 150) { char *e = dg_names + slen(dg_names); e = dput(e, (const char *)tex + 0x10, 24); sput(e, " "); }   /* <= 178 of 200 */
     for (i = 0; i < S->ntex; i++) {
         const char *a = (const char *)tex + 0x10, *b = (const char *)S->tex[i] + 0x10;
         int k = 0;
         while (k < 32 && a[k] && (a[k] | 0x20) == (b[k] | 0x20)) k++;
-        if (k == 32 || (a[k] == 0 && b[k] == 0)) {
-            if (S->tex[i] != tex) { sw_mat[sw_n] = mat; sw_tex[sw_n++] = tex; *(u8 **)mat = S->tex[i]; dg_swaps++; }
-            break;
-        }
+        if (k == 32 || (a[k] == 0 && b[k] == 0)) return S->tex[i];
     }
+    return 0;
+}
+static void swap_mat(u8 *mat, u8 *to)      /* until the caller puts sw_tex back */
+{
+    u8 *tex = *(u8 **)mat;
+    if (!to || to == tex || sw_n >= 96) return;
+    sw_mat[sw_n] = mat; sw_tex[sw_n++] = tex; *(u8 **)mat = to; dg_swaps++;
+}
+static u8 *__cdecl swap_cb(u8 *mat, void *data)
+{
+    u8 *tex = *(u8 **)mat;
+    if (!tex) return mat;
+    dg_mats++;
+    if (slen(dg_names) < 150) { char *e = dg_names + slen(dg_names); e = dput(e, (const char *)tex + 0x10, 24); sput(e, " "); }   /* <= 178 of 200 */
+    swap_mat(mat, sub_tex(&subs[(int)data], tex));
     return mat;
 }
 
@@ -2470,6 +2441,74 @@ static u8 *__cdecl looks_render(u8 *atomic)
     for (i = sw_n - 1; i >= n0; i--) *(u8 **)sw_mat[i] = sw_tex[i];
     sw_n = n0;
     return r;
+}
+
+/* ---- player model: skin of the sub (player.bmp, else player.txd) */
+static u8 *__cdecl skin_swap_cb(u8 *mat, void *data)
+{
+    Sub *S = &subs[(int)data];
+    u8 *tex = *(u8 **)mat, *to = S->skin_on ? S->skin : 0;
+    if (!to && tex) to = sub_tex(S, tex);
+    /* not in the .txd: often the main player's skin, which the game leaves in the
+       materials of the model for good (the name of the texture is lost) */
+    swap_mat(mat, to ? to : S->ptex);
+    return mat;
+}
+
+/* the sub whose ped this atomic belongs to, if it has its own skin; else -1 */
+static int skin_sub(u8 *atomic)
+{
+    int i, k;
+    if (!g_nsub || !ed.active || !atomic) return -1;
+    for (k = 0; k < g_nsub; k++) {
+        Sub *S = &subs[k];
+        if (!S->skin_on && !S->ptex) continue;
+        for (i = 0; i < S->npslot; i++) {
+            u8 *ped = ent_at(A_PEDPOOL, S->pslot[i], 0x6D8);
+            if (ped && *(u32 *)(ped + 0x4C) == *(u32 *)(atomic + 0x3C)) return k;
+        }
+    }
+    return -1;
+}
+
+/* the game's callback behind the patched instruction (mov eax, [A_SKIN_TEX]) */
+__declspec(naked) static u8 *__cdecl skin_orig(u8 *atomic)
+{
+    __asm {
+        mov eax, A_SKIN_TEX
+        mov eax, dword ptr [eax]
+        push SITE_SKIN_CB + 5
+        ret
+    }
+}
+
+/* replaces the player's render callback 0x581AE0. The textures are put back after
+   the draw: without a player.dff the sub shares its materials with the main player */
+static u8 *__cdecl skin_render(u8 *atomic)
+{
+    int i, n0 = sw_n, k = skin_sub(atomic);
+    u8 *geo;
+    if (k < 0) return skin_orig(atomic);
+    geo = *(u8 **)(atomic + 0x18);
+    if (geo) ((ForAllFn)F_GEOM_MATERIALS)(geo, (void *)skin_swap_cb, (void *)k);
+    ((AtomCB)F_ATOMIC_DEFAULT)(atomic);
+    for (i = sw_n - 1; i >= n0; i--) *(u8 **)sw_mat[i] = sw_tex[i];
+    sw_n = n0;
+    return atomic;
+}
+
+static void install_skin_patch(void)
+{
+    static const u8 ORIG[5] = { 0xA1, 0x94, 0xAE, 0x94, 0x00 };
+    u8 *p = (u8 *)SITE_SKIN_CB;
+    u32 old;
+    int i;
+    for (i = 0; i < 5; i++) if (p[i] != ORIG[i]) { logs("skin patch: unexpected bytes, skipped"); return; }
+    if (!pVirtualProtect(p, 5, 0x40, &old)) return;
+    p[0] = 0xE9;
+    *(int *)(p + 1) = (int)((u32)skin_render - (SITE_SKIN_CB + 5));
+    pVirtualProtect(p, 5, old, &old);
+    logs("skin patch installed");
 }
 
 static u8 *__cdecl wrap_cb(u8 *atomic, void *data)
@@ -2585,6 +2624,7 @@ static u8 *__cdecl deferred_render(u8 *atomic)
 #define F_TXD_POP        0x580AA0
 #define F_TXD_SETCUR     0x580AD0
 #define F_TXD_ADDREF     0x580A60
+#define F_RW_TXD_SETCUR  0x64E0E0      /* RwTexDictionarySetCurrent */
 #define F_CLUMP_READ     0x641A10
 #define F_SETATOMCB_CB   0x5412A0      /* RpClumpForAllAtomics callback: set render callback */
 typedef void (__cdecl *VFnc)(void);
@@ -2673,11 +2713,13 @@ static void dff_unregister(void)
     }
 }
 
-static u8 *read_clump(const char *path, int txdslot)
+/* textures by name from the game's txd slot, or from the dictionary txd if not 0 */
+static u8 *read_clump(const char *path, int txdslot, u8 *txd)
 {
     u8 *st, *clump = 0;
     ((VFnc)F_TXD_PUSH)();
-    ((I1cFn)F_TXD_SETCUR)(txdslot);
+    if (txd) ((RwP1Fn)F_RW_TXD_SETCUR)(txd);
+    else ((I1cFn)F_TXD_SETCUR)(txdslot);
     st = ((StreamOpenFn)F_STREAM_OPEN)(2, 1, path);
     if (st) {
         if (((StreamFindFn)F_STREAM_FIND)(st, 0x10, 0, 0)) clump = ((RwP1Fn)F_CLUMP_READ)(st);   /* rwID_CLUMP */
@@ -2718,7 +2760,7 @@ static int load_dff(int k, const char *fname, u32 sz, u32 t0, u32 t1)
     if (G8(A_STREAMINFO + orig * 0x14) != 1) { sput(sput(line, "looks: model not loaded: "), fname); logs(line); return -1; }
     L->ready = 0;
     looks_path(path, k, fname);
-    clump = read_clump(path, *(short *)(mi[orig] + 0x26));
+    clump = read_clump(path, *(short *)(mi[orig] + 0x26), orig == 0 && subs[k].ptex ? subs[k].ptxd : 0);
     if (!clump) { sput(sput(line, "looks: could not read "), fname); logs(line); return -1; }
     {
         u8 *info = clone_mem[L - lk_dff];
@@ -2952,7 +2994,7 @@ static void looks_unload(void)
     pal_game = -1;
     for (k = 0; k < MAXSUB; k++) {
         Sub *S = &subs[k];
-        S->pal_n = 0; S->ntex = 0; S->skin_on = 0; S->ndff = 0; S->part_on = 0; S->looks[0] = 0;
+        S->pal_n = 0; S->ntex = 0; S->skin_on = 0; S->ptxd = S->ptex = 0; S->ndff = 0; S->part_on = 0; S->looks[0] = 0;
     }
     looks_any = 0;
     memset(wr_atom, 0, sizeof(wr_atom)); wr_count = 0;
@@ -2992,8 +3034,13 @@ static void looks_load_one(int k, int *pal_next)
             }
             if (L->txd) {                                   /* its textures: list at txd + 8, link at tex + 8 */
                 u8 *head = L->txd + 8, *l = *(u8 **)head;
-                int guard = 0;
+                int guard = 0, first = S->ntex;
                 while (l && l != head && S->ntex < 256 && guard++ < 4096) { S->tex[S->ntex++] = l - 8; l = *(u8 **)l; }
+                if (name_eq("player", nm, 56) && S->ntex > first) {      /* player.txd: the skin of the sub player */
+                    S->ptxd = L->txd; S->ptex = S->tex[first];
+                    for (i = first; i < S->ntex; i++)
+                        if (name_eq("player", (const char *)S->tex[i] + 0x10, 32)) { S->ptex = S->tex[i]; break; }
+                }
                 looks_add_desc(S, nm);
                 looks_any = 1;
             }
@@ -3253,7 +3300,7 @@ static struct {
 static short vis[MAXFILES];            /* the listed files (FIND filter): menu.sel / top index vis[] */
 static int nvis;
 #define MENU_ITEMS 3
-#define RE_VERSION "v1.05"                 /* shown at the right end of the F6 panel header */
+#define RE_VERSION "v1.05.1"               /* shown at the right end of the F6 panel header */
 
 static int newer_ft(const u32 *a, const u32 *b) { return a[1] != b[1] ? a[1] > b[1] : a[0] > b[0]; }
 static int newer(const FileEnt *a, const FileEnt *b) { return newer_ft(a->ft, b->ft); }
@@ -4783,7 +4830,7 @@ static void draw_menu(void)
         rect(x0, y0, x1, y1, 0, 0, 0, 200);
         rect(x0, y0, x0 + g_w * 0.004f, y1, 235, 125, 40, 240);
         text(x0 + g_w * 0.025f * K, y0 + lh * 0.4f, 1.0f, 235, 125, 40, "REPLAY EDITOR");
-        text(x1 - g_w * 0.045f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
+        text(x1 - g_w * 0.060f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
         for (i = 0; i < MENU_ITEMS; i++) {
             y = y0 + lh * (1.7f + i * 1.1f);
             if (menu.sel == i) rect(x0 + g_w * 0.015f * K, y - lh * 0.15f, x1 - g_w * 0.015f * K, y + lh * 0.95f, 235, 125, 40, 200);
@@ -4802,7 +4849,7 @@ static void draw_menu(void)
         else { t = sput(title3, g_pick_slot < g_nsub ? "REPLACE " : "ADD "); t = subname_put(t, g_pick_slot); sput(t, " - SELECT A .rep FILE"); }
     }
     text(x0 + g_w * 0.025f * K, y0 + lh * 0.4f, 1.0f, 235, 125, 40, TITLES[menu.mode]);
-    text(x1 - g_w * 0.045f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
+    text(x1 - g_w * 0.060f * K, y0 + lh * 0.55f, 0.6f, 170, 170, 170, RE_VERSION);
     if (nfiles == 0)
         text(x0 + g_w * 0.030f * K, y0 + lh * 1.8f, 0.8f, 255, 210, 120, menu.mode == 3 ? (g_pick_mus ? "NO .mp3 FILES IN THE USER FOLDER" : "NO .rep FILES IN THE USER FOLDER") : menu.mode == 2 ? "NO .prj FILES IN THE USER FOLDER"
              : "NO .rep OR .prj FILES IN THE USER FOLDER (F2 SAVES replay.rep THERE)");

@@ -1,4 +1,4 @@
-# Replay Editor for GTA Vice City (v1.05)
+# Replay Editor for GTA Vice City (v1.05.1)
 
 A CLEO mod that works like the GTA IV video editor. Open a replay saved with F2 inside the game,
 re-shoot the camera, trim the start and end, and save the result as a project file.
@@ -201,8 +201,9 @@ The files are not saved in the `.prj`, so changing the folder changes the look o
 
 | File | Effect |
 |---|---|
-| `player.bmp` | Skin of the sub player (like `models\generic\player.bmp`) |
+| `player.bmp` | Skin of the sub player (like `models\generic\player.bmp`); used instead of a `player.txd` in the same folder |
 | `<model>.txd` (e.g. `pcj600.txd`) | Textures of the sub replay's vehicles / peds: every texture with the same name as one in the file is replaced |
+| `player.txd` | Skin of the sub player as a `.txd`: used instead of the main player's skin (`player.bmp` in `models\generic` or modloader). Parts whose texture is not in the file get its texture `player` (or its first one) |
 | `carcols.dat` | Only the `col` section (the colour list) is used: the sub vehicles' recorded colour numbers show the colours of this list |
 | `<model>.dff` (e.g. `pcj600.dff`, `player.dff`) | Model of the sub replay's vehicle / player: the sub uses its own copy of the model, the main replay keeps the normal one |
 | `particle.cfg` | (experimental) Values of `particle.cfg` for particles created by the sub replay: size, lifetime, movement... and the colour, including its fade from the start colour to the fade colour |
