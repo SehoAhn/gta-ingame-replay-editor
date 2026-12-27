@@ -1,11 +1,11 @@
-# Replay Editor for GTA San Andreas (v1.05.1)
+# Replay Editor for GTA San Andreas (v1.06)
 
 A CLEO mod that works like the GTA IV video editor. Open a replay saved with F2 inside the game,
 re-shoot the camera, trim the start and end, and save the result as a project file.
 
 Made by BigSmoke from [gtastunting.net](https://gtastunting.net).
 
-This is the San Andreas version of the Vice City Replay Editor v1.05, with the same features (except the two
+This is the San Andreas version of the Vice City Replay Editor v1.06, with the same features (except the two
 Vice City-only SUB looks files, see below).
 
 ## Installation

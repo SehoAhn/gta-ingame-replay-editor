@@ -199,11 +199,11 @@ static float catmull(float p0, float p1, float p2, float p3, float u)
 
 /* interpolation of a segment (key -> next key), stored in the key's 'cut' byte:
    0 / 1 keep their old meaning (SMOOTH / CUT) so older projects load unchanged */
-enum { IP_SMOOTH, IP_CUT, IP_LINEAR, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CONST, IP_CUSTOM, IP_N };
-static const char *IP_NAME[IP_N] = { "SMOOTH", "CUT", "LINEAR", "EASE IN", "EASE OUT", "EASE IN-OUT", "CONSTANT SPEED", "CUSTOM" };
-/* B order: camera SMOOTH > LINEAR > EASE IN > EASE OUT > EASE IN-OUT > CONSTANT SPEED > CUSTOM > CUT
+enum { IP_SMOOTH, IP_CUT, IP_LINEAR, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CONST, IP_CUSTOM, IP_AUTO, IP_N };
+static const char *IP_NAME[IP_N] = { "SMOOTH", "CUT", "LINEAR", "EASE IN", "EASE OUT", "EASE IN-OUT", "CONSTANT SPEED", "CUSTOM", "AUTO" };
+/* B order: camera SMOOTH > AUTO > LINEAR > EASE IN > EASE OUT > EASE IN-OUT > CONSTANT SPEED > CUSTOM > CUT
             weather / time (value 0 = linear there) LINEAR > EASE IN > EASE OUT > EASE IN-OUT > CUSTOM > CUT */
-static const u8 IP_CAM_ORDER[] = { IP_SMOOTH, IP_LINEAR, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CONST, IP_CUSTOM, IP_CUT };
+static const u8 IP_CAM_ORDER[] = { IP_SMOOTH, IP_AUTO, IP_LINEAR, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CONST, IP_CUSTOM, IP_CUT };
 static const u8 IP_ENV_ORDER[] = { IP_SMOOTH, IP_EASEIN, IP_EASEOUT, IP_EASEINOUT, IP_CUSTOM, IP_CUT };
 static int ip_next(int cur, int env, int dir)
 {
@@ -778,8 +778,11 @@ typedef struct {
     float off[3];                      /* p.pos - target position at frame (FOLLOW) */
     u8 type, cut;
     u8 tgt, rsv;                       /* camera target: 0 = main player, n = SUB n player (was padding) */
+    u8 rcut, rrsv;                     /* angle: 0 = LINKED to the position, else 1 + its own IP_* / its curve id */
+    u8 pad[2];
 } Key;
-typedef char key_size_check[sizeof(Key) == 48 ? 1 : -1];   /* .prj layout */
+typedef char key_size_check[sizeof(Key) == 52 ? 1 : -1];   /* .prj layout */
+#define KEY_OLD 48                     /* its size before v8: without rcut .. pad */
 
 #define MAXKF 64
 static Key kf[MAXKF];
@@ -800,7 +803,9 @@ static int add_key(int frame, const Pose *p, int *added)
         if (nkf + nhk >= MAXKF) return -1;
         for (j = nkf; j > i; j--) kf[j] = kf[j - 1];
         nkf++;
-        kf[i].frame = frame; kf[i].p = *p; kf[i].cut = 0; kf[i].rsv = 0;
+        kf[i].frame = frame; kf[i].p = *p; kf[i].rsv = 0;
+        kf[i].cut = i > 0 && kf[i - 1].cut == IP_AUTO ? IP_AUTO : IP_SMOOTH;       /* AUTO goes on */
+        kf[i].rcut = kf[i].rrsv = kf[i].pad[0] = kf[i].pad[1] = 0;
         /* same type / target as the previous keyframe in time (FREE, main player when it is the first) */
         kf[i].type = i > 0 ? kf[i - 1].type : (u8)KF_FREE;
         kf[i].tgt = i > 0 ? kf[i - 1].tgt : 0;
@@ -841,75 +846,431 @@ static void delete_key(int i)
     nkf--;
 }
 
-/* camera for fractional frame t; 0 = no override (recorded camera) */
+/* the camera keys' time axis: the frames (San Andreas has corrected times here) */
+static float tpos(float x) { return x; }
+static float seg_u(float t, int fa, int fb)
+{
+    float d = tpos((float)fb) - tpos((float)fa);
+    return d > 0 ? (tpos(t) - tpos((float)fa)) / d : 0.0f;
+}
+
+/* ---- camera path: segment i = key i -> key i + 1. Two parts, each with its
+   own interpolation: the position (Key.cut / .rsv) and the angle = direction,
+   roll, zoom (Key.rcut / .rrsv; 0 = LINKED: it follows the position). */
+
 /* spline through p1 -> p2, or a straight line (LINEAR) */
 static float seg_interp(float p0, float p1, float p2, float p3, float u, int lin)
 {
     return lin ? p1 + (p2 - p1) * u : catmull(p0, p1, p2, p3, u);
 }
+static int is_fol(int type) { return type == KF_FOLLOW || type == KF_FOLLOWLOOK; }
+static int is_look(int type) { return type == KF_LOOK || type == KF_FOLLOWLOOK; }
+/* interpolation of the position / of the angle; IP_CUT also after the last key (the camera holds) */
+static int seg_ip(int i) { return i + 1 >= nkf ? IP_CUT : kf[i].cut < IP_N ? kf[i].cut : IP_SMOOTH; }
+static int seg_rip(int i)
+{
+    int ip = seg_ip(i);
+    return ip == IP_CUT || !kf[i].rcut ? ip : kf[i].rcut - 1 < IP_N ? kf[i].rcut - 1 : IP_SMOOTH;
+}
+static float seg_h(int i) { return i + 1 < nkf ? tpos((float)kf[i + 1].frame) - tpos((float)kf[i].frame) : 0.0f; }
+/* the four keys the spline of a segment uses (all the same key when it holds) */
+static void seg_keys(int i, const Key **q)
+{
+    q[1] = &kf[i];
+    if (seg_ip(i) == IP_CUT) { q[0] = q[2] = q[3] = q[1]; return; }
+    q[0] = i > 0 ? &kf[i - 1] : &kf[i];
+    q[2] = &kf[i + 1];
+    q[3] = i + 2 < nkf ? &kf[i + 2] : q[2];
+}
+/* their positions: world, or offsets from the segment's target (FOLLOW) */
+static void pos_pts(int i, float p[4][3])
+{
+    const Key *q[4];
+    int j, k;
+    seg_keys(i, q);
+    for (j = 0; j < 4; j++) {
+        if (is_fol(kf[i].type)) key_off(q[j], kf[i].tgt, p[j]);
+        else for (k = 0; k < 3; k++) p[j][k] = q[j]->p.pos[k];
+    }
+}
+/* spline parameter at time share u. CONSTANT SPEED / CUSTOM go by the distance
+   along the spline through p (arc-length table); hardly any (<= least) or an
+   overshoot: the curve's own value */
+static float path_param(int ip, int id, float u, float p[4][3], float least)
+{
+    float len[17], q[3], prev[3], tot = 0, want, v = u;
+    int s, k;
+    if ((ip != IP_CONST && ip != IP_CUSTOM) || !(u > 0)) return ease(ip, u);
+    if (ip == IP_CUSTOM) { Curve cv = seg_curve(ip, id); v = curve_y(&cv, u); }   /* distance share at time u */
+    for (s = 0; s <= 16; s++) {
+        float us = (float)s / 16.0f;
+        for (k = 0; k < 3; k++) q[k] = catmull(p[0][k], p[1][k], p[2][k], p[3][k], us);
+        if (s) { float dv[3]; dv[0] = q[0] - prev[0]; dv[1] = q[1] - prev[1]; dv[2] = q[2] - prev[2]; tot += fsqrt_(vdot(dv, dv)); }
+        len[s] = tot;
+        prev[0] = q[0]; prev[1] = q[1]; prev[2] = q[2];
+    }
+    u = v;
+    if (tot > least && v >= 0.0f && v <= 1.0f) {
+        want = v * tot;
+        for (s = 1; s < 16 && len[s] < want; s++) {}
+        u = ((float)(s - 1) + (len[s] > len[s - 1] ? (want - len[s - 1]) / (len[s] - len[s - 1]) : 0.0f)) / 16.0f;
+        u = fclamp(u, 0.0f, 1.0f);
+    }
+    return u;
+}
+static float pos_param(int i, float u)
+{
+    float p[4][3];
+    int ip = seg_ip(i);
+    if (ip == IP_CONST || ip == IP_CUSTOM) pos_pts(i, p);
+    return path_param(ip, kf[i].rsv, u, p, 0.05f);
+}
+/* the angle's: by the amount of turning when it has its own interpolation */
+static float ang_param(int i, float u)
+{
+    const Key *q[4];
+    float p[4][3], cp, y = 0;
+    int j, look = is_look(kf[i].type);
+    if (seg_ip(i) == IP_CUT || !kf[i].rcut) return pos_param(i, u);
+    seg_keys(i, q);
+    cp = fcos_(q[1]->p.pitch);
+    for (j = 0; j < 4; j++) {                      /* LOOK: the direction is the player's, only the roll turns */
+        y = j == 0 ? wrap_near(q[0]->p.yaw, q[1]->p.yaw) : j == 1 ? q[1]->p.yaw : wrap_near(q[j]->p.yaw, y);
+        p[j][0] = look ? 0.0f : y * cp;
+        p[j][1] = look ? 0.0f : q[j]->p.pitch;
+        p[j][2] = q[j]->p.roll;
+    }
+    return path_param(seg_rip(i), kf[i].rrsv, u, p, 0.01f);
+}
 
+/* ---- AUTO: every key gets a speed that both its segments share, so nothing
+   jumps or bends there; the segment is the cubic (Hermite) curve with these
+   speeds at its ends. Between two AUTO segments: the mean of their average
+   speeds weighted for the time spacing, not above their harmonic mean (no
+   bulging into the slower one). Next to another interpolation: the speed that
+   one has at the key; of a speed far above the segment's own the excess fades
+   within a short time at the key, so it makes no big detour. Before a hold
+   (last key, CUT): 0. All computed from the keys when needed, nothing is
+   stored. Channels: */
+enum { CH_POS, CH_DIR, CH_ROLL, CH_FOV };
+static const int CH_N[4] = { 3, 2, 1, 1 };
+static const float CH_SLACK[4] = { 5.0f, 1.0f, 0.5f, 30.0f };      /* m, rad, rad, degrees: detours up to 4/27 of it */
+#define MIX_SLACK 15.0f                                              /* m: FREE <-> FOLLOW */
+
+static float vlen(const float *v, int n) { float s = 0; int k; for (k = 0; k < n; k++) s += v[k] * v[k]; return fsqrt_(s); }
+static void vcap(float *v, int n, float most)
+{
+    float l = vlen(v, n);
+    int k;
+    if (l > most) for (k = 0; k < n; k++) v[k] *= most / l;
+}
+static int ch_ip(int i, int ch) { return ch == CH_POS ? seg_ip(i) : seg_rip(i); }
+
+/* where the camera of key j really is (a FOLLOW key moved in time went along) */
+static void key_world(int j, float *o)
+{
+    const Key *x = &kf[j];
+    int k;
+    if (is_fol(x->type)) { target_pos(x->tgt, (float)x->frame, o); for (k = 0; k < 3; k++) o[k] += x->off[k]; }
+    else for (k = 0; k < 3; k++) o[k] = x->p.pos[k];
+}
+static void dir_to(const float *from, const float *tgt, float *o)
+{
+    Pose p;
+    float t[3];
+    p.pos[0] = from[0]; p.pos[1] = from[1]; p.pos[2] = from[2];
+    t[0] = tgt[0]; t[1] = tgt[1]; t[2] = tgt[2] + LOOK_Z;
+    look_at(&p, t);
+    o[0] = p.yaw; o[1] = p.pitch;
+}
+/* the direction key j ends up showing: the player for the LOOK types */
+static void key_dir(int j, float *o)
+{
+    float w[3], t[3];
+    if (is_look(kf[j].type)) { key_world(j, w); target_pos(kf[j].tgt, (float)kf[j].frame, t); dir_to(w, t, o); }
+    else { o[0] = kf[j].p.yaw; o[1] = kf[j].p.pitch; }
+}
+/* start / end value of an AUTO segment */
+static void ch_ends(int i, int ch, float *s, float *e)
+{
+    const Key *b = &kf[i], *c = &kf[i + 1];
+    float t[3];
+    int k;
+    if (ch == CH_POS) {
+        key_world(i, s); key_world(i + 1, e);
+        if (is_fol(b->type)) {
+            for (k = 0; k < 3; k++) s[k] = b->off[k];
+            target_pos(b->tgt, (float)c->frame, t);
+            for (k = 0; k < 3; k++) e[k] -= t[k];
+            if (is_fol(c->type) && c->tgt == b->tgt) for (k = 0; k < 3; k++) e[k] = c->off[k];
+        }
+    } else if (ch == CH_DIR) {
+        s[0] = b->p.yaw; s[1] = b->p.pitch;
+        key_dir(i + 1, e);
+        e[0] = wrap_near(e[0], s[0]);
+    } else if (ch == CH_ROLL) { s[0] = b->p.roll; e[0] = c->p.roll; }
+    else { s[0] = b->p.fov; e[0] = c->p.fov; }
+}
+/* value of a segment that is not AUTO at time share u */
+static void ch_at(int i, int ch, float u, float *o)
+{
+    const Key *q[4];
+    float p[4][3], y;
+    int j, k, lin = ch_ip(i, ch) == IP_LINEAR;
+    u = ch == CH_POS ? pos_param(i, u) : ang_param(i, u);
+    if (ch == CH_POS) pos_pts(i, p);
+    else {
+        seg_keys(i, q);
+        y = q[1]->p.yaw;
+        for (j = 0; j < 4; j++) {
+            if (ch == CH_DIR) {
+                p[j][0] = j == 1 ? q[1]->p.yaw : wrap_near(q[j]->p.yaw, y);
+                if (j == 2) y = p[j][0];
+                p[j][1] = q[j]->p.pitch;
+            } else p[j][0] = ch == CH_ROLL ? q[j]->p.roll : q[j]->p.fov;
+        }
+    }
+    for (k = 0; k < CH_N[ch]; k++) o[k] = seg_interp(p[0][k], p[1][k], p[2][k], p[3][k], u, lin);
+}
+/* its speed at its start / end */
+static void ch_speed(int i, int ch, int end, float *v)
+{
+    float a[3], b[3], c[3], h = seg_h(i), d = 0.01f;
+    int k;
+    v[0] = v[1] = v[2] = 0;
+    if (h <= 0) return;
+    ch_at(i, ch, end ? 1.0f : 0.0f, a); ch_at(i, ch, end ? 1.0f - d : d, b); ch_at(i, ch, end ? 1.0f - 2 * d : 2 * d, c);
+    for (k = 0; k < CH_N[ch]; k++) v[k] = (end ? 1.0f : -1.0f) * (3 * a[k] - 4 * b[k] + c[k]) / (2 * d * h);
+}
+/* speed of a target at a frame (a teleport: none) */
+static void target_speed(int tg, int frame, float *v)
+{
+    float a = fclamp((float)frame - 2.0f, 0, (float)(nfr - 1)), b = fclamp((float)frame + 2.0f, 0, (float)(nfr - 1));
+    float p[3], q[3], h = tpos(b) - tpos(a);
+    int k;
+    target_pos(tg, a, p); target_pos(tg, b, q);
+    for (k = 0; k < 3; k++) v[k] = h > 0 ? (q[k] - p[k]) / h : 0.0f;
+    if (vlen(v, 3) > 3.4f) v[0] = v[1] = v[2] = 0;       /* > 100 m/s */
+}
+
+static void seg_pos(int i, float t, float u, float *out);
+/* aim of a LOOK segment at time t: its target, turning over to the next key's
+   one by the share ho */
+static void look_dir(int i, float t, const float *pos, float ho, float *o)
+{
+    const Key *b = &kf[i], *c = &kf[seg_ip(i) == IP_CUT ? i : i + 1];
+    float g[3], g2[3];
+    int k;
+    target_pos(b->tgt, t, g);
+    if (c->tgt != b->tgt) {
+        target_pos(c->tgt, t, g2);
+        for (k = 0; k < 3; k++) g[k] += (g2[k] - g[k]) * ho;
+    }
+    dir_to(pos, g, o);
+}
+static float sstep(float u) { return u * u * (3.0f - 2.0f * u); }
+static float look_ho(int i, float u)
+{
+    if (seg_rip(i) != IP_AUTO) return ang_param(i, u);
+    return is_look(kf[i + 1].type) ? sstep(u) : 0.0f;     /* (turning to a key's own direction: seg_ang) */
+}
+/* how fast the aim of LOOK segment i turns at its start / end */
+static void look_speed(int i, int end, float *v)
+{
+    float t0 = (float)kf[end ? i + 1 : i].frame, t1 = end ? t0 - 0.25f : t0 + 0.25f, pos[3], a[2], b[2], h, u0, u1;
+    v[0] = v[1] = v[2] = 0;
+    t1 = fclamp(t1, (float)kf[i].frame, i + 1 < nkf ? (float)kf[i + 1].frame : (float)(nfr - 1));
+    h = tpos(t1) - tpos(t0);
+    if (h == 0) return;
+    u0 = end ? 1.0f : 0.0f;
+    u1 = seg_ip(i) == IP_CUT ? 0.0f : seg_u(t1, kf[i].frame, kf[i + 1].frame);
+    if (seg_ip(i) == IP_CUT) u0 = 0;
+    seg_pos(i, t0, u0, pos); look_dir(i, t0, pos, look_ho(i, u0), a);
+    seg_pos(i, t1, u1, pos); look_dir(i, t1, pos, look_ho(i, u1), b);
+    v[0] = (wrap_near(b[0], a[0]) - a[0]) / h; v[1] = (b[1] - a[1]) / h;
+}
+
+/* nothing to match there: the first key, after a cut, to / from the recorded camera */
+static int tan_free(int i, int end)
+{
+    if (end) return i + 1 < nkf && kf[i + 1].type == KF_RECORDED;
+    return i == 0 || seg_ip(i - 1) == IP_CUT || kf[i - 1].type == KF_RECORDED;
+}
+/* speed of AUTO segment i at its start / end key (in the segment's own space);
+   returns the way its excess may take (0: no limit) */
+static float ch_tan(int i, int ch, int end, float *v)
+{
+    int n = CH_N[ch], k, o = end ? i + 1 : i - 1, mixed = 0;
+    float h = seg_h(i), s[3], e[3], D[3], w[3], c[3] = { 0, 0, 0 }, ho, l, m;
+    v[0] = v[1] = v[2] = 0;
+    if (h <= 0) return 0;
+    ch_ends(i, ch, s, e);
+    for (k = 0; k < n; k++) D[k] = (e[k] - s[k]) / h;
+    if (tan_free(i, end)) {
+        if (tan_free(i, !end)) { for (k = 0; k < n; k++) v[k] = D[k]; return 0; }
+        ch_tan(i, ch, !end, w);
+        for (k = 0; k < n; k++) v[k] = 1.5f * D[k] - 0.5f * w[k];
+        vcap(v, n, vlen(D, n));
+        return 0;
+    }
+    if (ch == CH_POS) {                            /* other space (world / offset from a player): add its speed */
+        int fi = is_fol(kf[i].type), fo = is_fol(kf[o].type), f = kf[end ? i + 1 : i].frame;
+        if (fi != fo || (fi && kf[i].tgt != kf[o].tgt)) {
+            mixed = 1;
+            if (fo) target_speed(kf[o].tgt, f, c);
+            if (fi) { target_speed(kf[i].tgt, f, w); for (k = 0; k < 3; k++) c[k] -= w[k]; }
+        }
+    }
+    if (ch == CH_DIR && is_look(kf[o].type)) look_speed(o, !end, v);
+    else if (seg_ip(o) == IP_CUT) { for (k = 0; k < n; k++) v[k] = c[k]; return MIX_SLACK; }
+    else if (ch_ip(o, ch) != IP_AUTO) ch_speed(o, ch, !end, v);
+    else {
+        ho = seg_h(o);
+        if (ho <= 0) return 0;
+        ch_ends(o, ch, s, e);
+        for (k = 0; k < n; k++) { w[k] = (e[k] - s[k]) / ho + c[k]; v[k] = (D[k] * ho + w[k] * h) / (h + ho); }
+        if (mixed) return MIX_SLACK;
+        l = vlen(D, n); m = vlen(w, n);
+        vcap(v, n, l > 0 && m > 0 ? (h + ho) / (h / l + ho / m) : 0.0f);
+        return 0;
+    }
+    for (k = 0; k < n; k++) v[k] += c[k];
+    return mixed ? MIX_SLACK : CH_SLACK[ch];
+}
+typedef struct { float s[3], e[3], v[2][3], x[2][3], w[2], h; int n; } Herm;   /* x: excess speeds, w: their share of the time */
+static void ch_herm(int i, int ch, Herm *m)
+{
+    int j, k;
+    float way, most, l;
+    m->h = seg_h(i); m->n = CH_N[ch];
+    ch_ends(i, ch, m->s, m->e);
+    for (k = 0, most = 0; k < m->n; k++) most += (m->e[k] - m->s[k]) * (m->e[k] - m->s[k]);
+    most = 3.0f * fsqrt_(most);                    /* way at a speed of 3 x the average */
+    for (j = 0; j < 2; j++) {
+        way = ch_tan(i, ch, j, m->v[j]);
+        for (k = 0; k < 3; k++) m->x[j][k] = m->v[j][k];
+        m->w[j] = 0;
+        if (way <= 0 || m->h <= 0) continue;
+        vcap(m->v[j], m->n, (most + way) / m->h);
+        for (k = 0; k < m->n; k++) m->x[j][k] -= m->v[j][k];
+        l = vlen(m->x[j], m->n) * m->h;
+        if (l > 0) m->w[j] = l > way ? way / l : 1.0f;
+    }
+}
+static void herm_at(const Herm *m, float u, float *o)
+{
+    float u2 = u * u, u3 = u2 * u, a = 0, b = 0, q;
+    int k;
+    if (m->w[0] > 0 && u < m->w[0]) { q = 1.0f - u / m->w[0]; a = (q * q - q * q * q) * m->w[0] * m->h; }
+    if (m->w[1] > 0 && 1.0f - u < m->w[1]) { q = 1.0f - (1.0f - u) / m->w[1]; b = (q * q * q - q * q) * m->w[1] * m->h; }
+    for (k = 0; k < m->n; k++) {
+        o[k] = m->s[k] + (m->e[k] - m->s[k]) * (3 * u2 - 2 * u3) + ((u3 - 2 * u2 + u) * m->v[0][k] + (u3 - u2) * m->v[1][k]) * m->h;
+        if (a != 0) o[k] += a * m->x[0][k];
+        if (b != 0) o[k] += b * m->x[1][k];
+    }
+}
+static void ch_auto(int i, int ch, float u, float *o) { Herm m; ch_herm(i, ch, &m); herm_at(&m, u, o); }
+
+/* world position at time t (time share u) */
+static void seg_pos(int i, float t, float u, float *out)
+{
+    float pl[3];
+    int k;
+    if (seg_ip(i) == IP_AUTO) ch_auto(i, CH_POS, u, out);
+    else ch_at(i, CH_POS, u, out);
+    if (is_fol(kf[i].type)) {
+        target_pos(kf[i].tgt, t, pl);
+        for (k = 0; k < 3; k++) out[k] = pl[k] + out[k];
+    }
+}
+/* direction, roll, zoom; out->pos is set */
+static void seg_ang(int i, float t, float u, Pose *out)
+{
+    float o[3], a[2], g[3];
+    int au = seg_rip(i) == IP_AUTO;
+    if (au) ch_auto(i, CH_ROLL, u, o); else ch_at(i, CH_ROLL, u, o);
+    out->roll = o[0];
+    if (au) ch_auto(i, CH_FOV, u, o); else ch_at(i, CH_FOV, u, o);
+    out->fov = fclamp(o[0], 5.0f, 170.0f);
+    if (!is_look(kf[i].type)) {                    /* the keyframes' own direction */
+        if (au) ch_auto(i, CH_DIR, u, o); else ch_at(i, CH_DIR, u, o);
+    } else {
+        look_dir(i, t, out->pos, look_ho(i, u), o);
+        if (au && (kf[i + 1].type == KF_FREE || kf[i + 1].type == KF_FOLLOW)) {   /* AUTO: turn to the next key's own direction */
+            float w[3], k = sstep(u);
+            key_world(i + 1, w);
+            target_pos(kf[i].tgt, (float)kf[i + 1].frame, g);
+            dir_to(w, g, a);
+            o[0] += (wrap_near(kf[i + 1].p.yaw, a[0]) - a[0]) * k;
+            o[1] += (kf[i + 1].p.pitch - a[1]) * k;
+            if (seg_rip(i + 1) != IP_AUTO) {       /* it holds / has its own speed (AUTO takes the aim's one): end with that */
+                float nv[3] = { 0, 0, 0 }, lv[3], h = seg_h(i), l, q;
+                if (seg_ip(i + 1) != IP_CUT) ch_speed(i + 1, CH_DIR, 0, nv);
+                look_speed(i, 1, lv);
+                nv[0] -= lv[0]; nv[1] -= lv[1];
+                l = vlen(nv, 2) * h;
+                k = l > CH_SLACK[CH_DIR] ? CH_SLACK[CH_DIR] / l : 1.0f;
+                if (1.0f - u < k) {
+                    q = 1.0f - (1.0f - u) / k; q = (q * q * q - q * q) * k * h;
+                    o[0] += nv[0] * q; o[1] += nv[1] * q;
+                }
+            }
+        }
+    }
+    out->yaw = o[0];
+    out->pitch = is_look(kf[i].type) && !au ? o[1] : fclamp(o[1], -1.55f, 1.55f);
+}
+
+/* camera for fractional frame t; 0 = no override (recorded camera) */
 static int eval_path(float t, Pose *out)
 {
-    int i, i0, i2, i3, type, k, ip, fol, lin, st;
-    float u = 0, pl[3], tgt[3], oa[3], ob[3], oc[3], od[3];
-    const Key *a, *b, *c, *d;
+    int i;
+    float u = 0;
     if (nkf == 0 || t < (float)kf[0].frame) return 0;
     for (i = 0; i + 1 < nkf && (float)kf[i + 1].frame <= t; i++) {}
-    type = kf[i].type;
-    if (type == KF_RECORDED) return 0;
-    ip = kf[i].cut < IP_N ? kf[i].cut : IP_SMOOTH;
-    if (i + 1 < nkf && ip != IP_CUT) u = (t - (float)kf[i].frame) / (float)(kf[i + 1].frame - kf[i].frame);
-    i0 = i > 0 ? i - 1 : i;
-    i2 = i + 1 < nkf ? i + 1 : i;
-    i3 = i + 2 < nkf ? i + 2 : i2;
-    if (i + 1 >= nkf || ip == IP_CUT) { i0 = i2 = i3 = i; u = 0; }
-    a = &kf[i0]; b = &kf[i]; c = &kf[i2]; d = &kf[i3];
-    fol = type == KF_FOLLOW || type == KF_FOLLOWLOOK;
-    lin = ip == IP_LINEAR;
-    st = b->tgt;                                   /* the segment follows / looks at its first key's target */
-    if (fol) { key_off(a, st, oa); key_off(b, st, ob); key_off(c, st, oc); key_off(d, st, od); }
-    if ((ip == IP_CONST || ip == IP_CUSTOM) && u > 0) {   /* by the distance along the path: arc-length table */
-        float len[17], q[3], prev[3], tot = 0, want, v = u;
-        int s;
-        if (ip == IP_CUSTOM) { Curve cv = seg_curve(ip, kf[i].rsv); v = curve_y(&cv, u); }   /* distance share at time u */
-        for (s = 0; s <= 16; s++) {
-            float us = (float)s / 16.0f;
-            for (k = 0; k < 3; k++)
-                q[k] = fol ? catmull(oa[k], ob[k], oc[k], od[k], us) : catmull(a->p.pos[k], b->p.pos[k], c->p.pos[k], d->p.pos[k], us);
-            if (s) { float dv[3]; dv[0] = q[0] - prev[0]; dv[1] = q[1] - prev[1]; dv[2] = q[2] - prev[2]; tot += fsqrt_(vdot(dv, dv)); }
-            len[s] = tot;
-            prev[0] = q[0]; prev[1] = q[1]; prev[2] = q[2];
-        }
-        u = v;
-        if (tot > 0.05f && v >= 0.0f && v <= 1.0f) {   /* hardly moving (only turning) / overshoot: the curve's u */
-            want = v * tot;
-            for (s = 1; s < 16 && len[s] < want; s++) {}
-            u = ((float)(s - 1) + (len[s] > len[s - 1] ? (want - len[s - 1]) / (len[s] - len[s - 1]) : 0.0f)) / 16.0f;
-            u = fclamp(u, 0.0f, 1.0f);
-        }
-    } else u = ease(ip, u);
-    target_pos(st, t, pl);
-    for (k = 0; k < 3; k++) {
-        if (fol) out->pos[k] = pl[k] + seg_interp(oa[k], ob[k], oc[k], od[k], u, lin);
-        else out->pos[k] = seg_interp(a->p.pos[k], b->p.pos[k], c->p.pos[k], d->p.pos[k], u, lin);
-    }
-    out->roll = seg_interp(a->p.roll, b->p.roll, c->p.roll, d->p.roll, u, lin);
-    out->fov = fclamp(seg_interp(a->p.fov, b->p.fov, c->p.fov, d->p.fov, u, lin), 5.0f, 170.0f);
-    if (type == KF_FREE || type == KF_FOLLOW) {   /* the keyframes' own direction */
-        float y1 = b->p.yaw, y0 = wrap_near(a->p.yaw, y1), y2 = wrap_near(c->p.yaw, y1), y3 = wrap_near(d->p.yaw, y2);
-        out->yaw = seg_interp(y0, y1, y2, y3, u, lin);
-        out->pitch = fclamp(seg_interp(a->p.pitch, b->p.pitch, c->p.pitch, d->p.pitch, u, lin), -1.55f, 1.55f);
-    } else {
-        tgt[0] = pl[0]; tgt[1] = pl[1]; tgt[2] = pl[2];
-        if (c != b && c->tgt != st) {              /* next key looks at another player: turn over to it */
-            float t2[3];
-            target_pos(c->tgt, t, t2);
-            for (k = 0; k < 3; k++) tgt[k] += (t2[k] - tgt[k]) * u;
-        }
-        tgt[2] += LOOK_Z;
-        look_at(out, tgt);
-    }
+    if (kf[i].type == KF_RECORDED) return 0;
+    if (seg_ip(i) != IP_CUT) u = seg_u(t, kf[i].frame, kf[i + 1].frame);
+    seg_pos(i, t, u, out->pos);
+    seg_ang(i, t, u, out);
     return 1;
+}
+
+/* AUTO segment: its path (g = 0) or its turning (1; hardly any: roll, then
+   zoom) in 16 steps; len[s] = way until step s, returns all of it */
+static float auto_way(int i, int g, float *len)
+{
+    int ch = g ? is_look(kf[i].type) ? CH_ROLL : CH_DIR : CH_POS, s, k;
+    float o[3], p[3], tot = 0;
+    Herm m;
+    for (;; ch++) {
+        ch_herm(i, ch, &m);
+        tot = 0;
+        for (s = 0; s <= 16; s++) {
+            herm_at(&m, (float)s / 16.0f, o);
+            if (s) { for (k = 0; k < CH_N[ch]; k++) p[k] -= o[k]; tot += vlen(p, CH_N[ch]); }
+            len[s] = tot;
+            for (k = 0; k < CH_N[ch]; k++) p[k] = o[k];
+        }
+        if (tot > (g ? 0.01f : 0.05f)) return tot;
+        if (ch == CH_POS || ch == CH_FOV) return 0;
+    }
+}
+/* the graph curve closest to an AUTO segment (least squares; with the points
+   at 1/3 and 2/3 of the time the curve's x is its parameter) */
+static Curve auto_curve(int i, int g)
+{
+    float len[17], tot = auto_way(i, g, len), aa = 0, ab = 0, bb = 0, ay = 0, by = 0, det;
+    Curve c = CV_PRESET[0];
+    int s;
+    if (tot <= 0) return c;
+    for (s = 1; s < 16; s++) {
+        float x = (float)s / 16.0f, r = 1.0f - x, a = 3 * r * r * x, b = 3 * r * x * x, y = len[s] / tot - x * x * x;
+        aa += a * a; ab += a * b; bb += b * b; ay += a * y; by += b * y;
+    }
+    det = aa * bb - ab * ab;
+    c.y1 = (ay * bb - by * ab) / det; c.y2 = (by * aa - ay * ab) / det;
+    cv_sane(&c);
+    return c;
 }
 
 /* ---------------------------------------------------------------- editor */
@@ -985,7 +1346,7 @@ static void poll_keys(void)
 {
     static const u8 used[] = { 0x08, 0x09, 0x0D, 0x10, 0x11, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
                                0x27, 0x28, 0x2E, 0x31, 0x32, 0x33, 0x34, 0x35, 'A', 'B', 'C', 'D', 'E', 'F',
-                               'H', 'I', 'K', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'Z', 0x01, 0x36, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
+                               'H', 'I', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'Z', 0x01, 0x36, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
                                0xBB, 0xBC, 0xBD, 0xBE, 0xDB, 0xDD };
     static u8 inused[256];
     int i;
@@ -1647,13 +2008,15 @@ static int start_window(void)
        0 = not embedded) -> the project loads even without its .rep
    nfr/t0/t1 identify the recording of the source .rep */
 #define PRJ_MAGIC 0x4A525052u                     /* "RPRJ" */
-#define PRJ_VERSION 7                             /* 4: + weather / time keys before the replay
+#define PRJ_VERSION 8                             /* 4: + weather / time keys before the replay
                                                      5: key / mark positions in ms from the main start
                                                         + SUB 1 (name, offset, the sub .rep) at the end
                                                      6: + music: u32 on, name 260 (an .mp3 of the user
                                                         folder, not its data), s32 start ms, s32 volume %
                                                      7: + CUSTOM curves: u32 n, n x Curve (16 bytes), the
-                                                        ids 1 .. n of the keys' spare byte */
+                                                        ids 1 .. n of the keys' spare byte
+                                                     8: camera keys 52 bytes (was 48): + the angle's own
+                                                        interpolation and curve id */
 #define REP_MAX (8 + MAXCH * BUFSZ)
 #define TMP_REP "ReplayEditor.tmp"                /* embedded replay extracted for the game's loader */
 typedef struct { u32 magic, version, nfr, t0, t1; int in, out, nkf; char src[260]; } PrjHdr;
@@ -1715,14 +2078,25 @@ static int read_prj(const char *name, PrjHdr *h, Key *keys, u32 *rep_size, int w
     fh = pCreateFileA(name, 0x80000000, 1, 0, 3, 0x80, 0);   /* GENERIC_READ, OPEN_EXISTING */
     if (fh == (void *)-1) return 0;
     ok = pReadFile(fh, h, sizeof(*h), &r, 0) && r == sizeof(*h) && h->magic == PRJ_MAGIC
-         && h->version >= 2 && h->version <= 7 && h->nfr > 0 && h->nkf >= 0 && h->nkf <= MAXKF
+         && h->version >= 2 && h->version <= PRJ_VERSION && h->nfr > 0 && h->nkf >= 0 && h->nkf <= MAXKF
          && (h->version >= 5 || (h->in >= 0 && h->in <= h->out && h->out < (int)h->nfr));
     if (ok) ld_version = h->version;
     if (ok) {
         h->src[259] = 0;
         ok = h->src[0] != 0;
     }
-    if (ok && h->nkf) ok = pReadFile(fh, keys, sizeof(Key) * h->nkf, &r, 0) && r == sizeof(Key) * (u32)h->nkf;
+    if (ok && h->nkf) {
+        u32 ks = h->version >= 8 ? sizeof(Key) : KEY_OLD;
+        int j;
+        ok = pReadFile(fh, keys, ks * h->nkf, &r, 0) && r == ks * (u32)h->nkf;
+        if (ok && ks == KEY_OLD)                              /* spread them out, from the last one */
+            for (j = h->nkf - 1; j >= 0; j--) {
+                u8 one[KEY_OLD];
+                memcpy(one, (u8 *)keys + KEY_OLD * j, KEY_OLD);
+                memset(&keys[j], 0, sizeof(Key));
+                memcpy(&keys[j], one, KEY_OLD);
+            }
+    }
     ld_nek[0] = ld_nek[1] = 0;
     if (ok && h->version >= 4) {
         int tr;
@@ -1920,7 +2294,7 @@ static int write_prj(const char *name)
     {                                                       /* CUSTOM curves 1 .. n (ids in the keys) */
         u32 nc = 0;
         int t2;
-        for (i = 0; i < nall; i++) if (allk[i].rsv > nc) nc = allk[i].rsv;
+        for (i = 0; i < nall; i++) { if (allk[i].rsv > nc) nc = allk[i].rsv; if (allk[i].rrsv > nc) nc = allk[i].rrsv; }
         for (t2 = 0; t2 < 2; t2++) {
             for (i = 0; i < nek[t2]; i++) if (ek[t2][i].rsv > nc) nc = ek[t2][i].rsv;
             for (i = 0; i < nhek[t2]; i++) if (hek[t2][i].rsv > nc) nc = hek[t2][i].rsv;
@@ -2239,6 +2613,8 @@ static void open_project(const char *name, int viewer)
         if (kf[i].cut >= IP_N) kf[i].cut = IP_SMOOTH;                          /* unknown interpolation */
         if (kf[i].tgt > g_nsub) kf[i].tgt = 0;                                 /* its sub is not loaded */
         if (kf[i].rsv > ld_ncv) kf[i].rsv = 0;                                 /* curve id (v7), else none */
+        if (kf[i].rcut > IP_N || kf[i].rcut == IP_CUT + 1) kf[i].rcut = 0;     /* angle (v8): unknown -> LINKED */
+        if (kf[i].rrsv > ld_ncv || !kf[i].rcut) kf[i].rrsv = 0;
     } }
     memcpy(ek, ld_ek, sizeof(ek));
     { int i, tr; for (tr = 0; tr < 2; tr++) for (i = 0; i < ld_nek[tr]; i++) if (ek[tr][i].rsv > ld_ncv) ek[tr][i].rsv = 0; }
@@ -3300,7 +3676,7 @@ static struct {
 static short vis[MAXFILES];            /* the listed files (FIND filter): menu.sel / top index vis[] */
 static int nvis;
 #define MENU_ITEMS 3
-#define RE_VERSION "v1.05.1"               /* shown at the right end of the F6 panel header */
+#define RE_VERSION "v1.06"                 /* shown at the right end of the F6 panel header */
 
 static int newer_ft(const u32 *a, const u32 *b) { return a[1] != b[1] ? a[1] > b[1] : a[0] > b[0]; }
 static int newer(const FileEnt *a, const FileEnt *b) { return newer_ft(a->ft, b->ft); }
@@ -4099,6 +4475,7 @@ static void mus_load_prj(void)
 }
 
 static void curve_keys(int f, int shift);
+static char *ang_put(char *e, int i);
 static void __cdecl hk_update(void)
 {
     int shift, f, i;
@@ -4258,7 +4635,8 @@ t_done:
         char line[80], *e;
         kf[ed.sel].cut = (u8)ip_next(kf[ed.sel].cut, 0, key_now[0x10] ? -1 : 1);
         ed.dirty = 1;
-        e = sput(line, "KEYFRAME "); e = iput(e, ed.sel + 1, 0); e = sput(e, ": "); sput(e, ip_name(kf[ed.sel].cut, 0));
+        e = sput(line, "KEYFRAME "); e = iput(e, ed.sel + 1, 0); e = sput(e, ": "); e = sput(e, ip_name(kf[ed.sel].cut, 0));
+        ang_put(e, ed.sel);
         message(line, 700);
     }
 keys_done:
@@ -4351,9 +4729,9 @@ static const char *HELP[] = {
     "                MOUSE: LOOK    Z/C: ROLL    R: RESET ROLL    -/=: ZOOM",
     "                SHIFT: FAST    CTRL: SLOW",
     "KEYFRAMES  K: ADD/UPDATE AT THIS FRAME    DEL: DELETE SELECTED    [ / ]: MOVE SELECTED -/+1 FRAME",
-    "                PGUP/PGDN: PREVIOUS/NEXT    T / SHIFT+T: TYPE / TARGET    B / SHIFT+B: INTERPOLATION (SMOOTH, LINEAR, EASE.., CUT)",
+    "                PGUP/PGDN: PREVIOUS/NEXT    T / SHIFT+T: TYPE / TARGET    B / SHIFT+B: INTERPOLATION (SMOOTH, AUTO, LINEAR, EASE.., CUT)",
     "                P: PREVIEW FROM START MARK",
-    "                V: CURVE GRAPH OF THE SELECTED SEGMENT (CUSTOM INTERPOLATION)    CTRL+C / CTRL+V: COPY / PASTE ITS CURVE",
+    "                V: CURVE GRAPHS OF THE SELECTED SEGMENT: POSITION AND ANGLE (CUSTOM INTERPOLATION)    CTRL+C / CTRL+V: COPY / PASTE A CURVE",
     "TRACKS     UP/DOWN: SELECT TRACK (CAMERA / WEATHER / TIME / MUSIC / SUB 1..9)    N: ADD A SUB REPLAY (UP TO 9)",
     "                WEATHER  T OR ,/.: CHANGE TYPE        TIME  ,/.: -/+ 10 MIN (SHIFT: 1 HOUR)",
     "                SUB n  K: REPLACE SUB REPLAY    DEL: REMOVE    [ / ]: MOVE -/+1 FRAME (SHIFT: 1 SEC)",
@@ -4452,14 +4830,17 @@ static void draw_lane(int tr, float x0, float x1, float y, int selected)
         if (tr == TR_CAM) {
             const u8 *kc = KF_COL[kf[i].type];
             rect(kx, y + g_h * 0.005f, nx, yb - g_h * 0.005f, kc[0], kc[1], kc[2], cut ? 90 : 200);
-            if (!cut && !last && ip != IP_SMOOTH)          /* speed bar: bright = fast, dark = slow */
+            if (!cut && !last && ip != IP_SMOOTH) {        /* speed bar: bright = fast, dark = slow */
+                float len[17], way = ip == IP_AUTO && kf[i].type != KF_RECORDED ? auto_way(i, 0, len) : 0;
                 for (j = 0; j < 8; j++) {
                     float sp;
-                    if (ip == IP_CUSTOM) { Curve cv = seg_curve(ip, kf[i].rsv); sp = curve_speed(&cv, ((float)j + 0.5f) / 8.0f) / 1.5f; }
+                    if (way > 0) sp = (len[2 * j + 2] - len[2 * j]) * 8.0f / way / 1.5f;
+                    else if (ip == IP_CUSTOM) { Curve cv = seg_curve(ip, kf[i].rsv); sp = curve_speed(&cv, ((float)j + 0.5f) / 8.0f) / 1.5f; }
                     else sp = ease_speed(ip, ((float)j + 0.5f) / 8.0f) / 1.5f;
                     int v = 40 + (int)(215.0f * fclamp(sp, 0.0f, 1.0f));
                     rect(kx + (nx - kx) * (float)j / 8.0f, yb - g_h * 0.0045f, kx + (nx - kx) * (float)(j + 1) / 8.0f, yb - g_h * 0.0015f, (u8)v, (u8)v, (u8)v, 230);
                 }
+            }
             c[0] = kc[0]; c[1] = kc[1]; c[2] = kc[2];
             if (kf[i].tgt) {                               /* looks at / follows SUB n: its number */
                 char num[2];
@@ -4490,11 +4871,21 @@ static void draw_lane(int tr, float x0, float x1, float y, int selected)
    progress (camera: share of the distance along the path). Editing a point
    makes the segment CUSTOM with its own curve, starting from the shape it
    had. Mouse: an own cursor (the game's mouse deltas, not passed on to the
-   camera while the graph is open), left button drags a point. */
-static struct { int open, sel, drag, lb; float cx, cy; } g_cv;
+   camera while the graph is open), left button drags a point.
+   The CAMERA track has two graphs side by side: 0 = the position, 1 = the
+   angle (direction, roll, zoom; y = share of the turning). LINKED: the angle
+   goes with the position; editing its graph, or L, gives it its own curve. */
+static struct { int open, sel, drag, lb; float cx, cy; } g_cv;      /* sel: point 0 / 1, + 2 = angle graph */
 static Curve g_clip;
 static int g_clip_ok;
 
+static int ang_own(int i) { return kf[i].rcut && kf[i].cut != IP_CUT; }     /* not LINKED */
+static char *ang_put(char *e, int i)                /* "  ANGLE: .." when it has its own interpolation */
+{
+    if (!ang_own(i)) return e;
+    e = sput(e, "  ANGLE: ");
+    return sput(e, ip_name(kf[i].rcut - 1, 0));
+}
 /* the segment being edited: its interpolation byte / curve id, frames */
 static int cv_target(u8 **cut, u8 **id, int *fa, int *fb, int *key)
 {
@@ -4517,42 +4908,63 @@ static void cv_mark(u8 *used)
 {
     int i, tr;
     memset(used, 0, NCV);
-    for (i = 0; i < nkf; i++) used[kf[i].rsv]++;
-    for (i = 0; i < nhk; i++) used[hkf[i].rsv]++;
+    for (i = 0; i < nkf; i++) { used[kf[i].rsv]++; used[kf[i].rrsv]++; }
+    for (i = 0; i < nhk; i++) { used[hkf[i].rsv]++; used[hkf[i].rrsv]++; }
     for (tr = 0; tr < 2; tr++) {
         for (i = 0; i < nek[tr]; i++) used[ek[tr][i].rsv]++;
         for (i = 0; i < nhek[tr]; i++) used[hek[tr][i].rsv]++;
     }
 }
-/* the segment's own editable curve: CUSTOM, not shared with another key */
-static Curve *cv_edit(u8 *cut, u8 *id)
+/* what graph g of the segment shows: its curve, or the one its type equals */
+static Curve cv_shown(int g, u8 *cut, u8 *id)
+{
+    int ip = *cut, n = *id;
+    if (ed.track != TR_CAM) return seg_curve(ip, n);
+    if (g && ang_own(ed.sel)) { ip = kf[ed.sel].rcut - 1; n = kf[ed.sel].rrsv; }
+    if (ip == IP_AUTO && kf[ed.sel].type != KF_RECORDED) return auto_curve(ed.sel, g);
+    return seg_curve(ip, n);
+}
+/* its own editable curve: CUSTOM, not shared with another key */
+static Curve *cv_edit(int g, u8 *cut, u8 *id)
 {
     static u8 used[NCV];
-    Curve c = seg_curve(*cut, *id);
-    int n;
+    Curve c = cv_shown(g, cut, id);
+    int n, own = *cut == IP_CUSTOM;
+    if (g) { id = &kf[ed.sel].rrsv; own = kf[ed.sel].rcut == IP_CUSTOM + 1; }
     cv_mark(used);
-    if (*cut == IP_CUSTOM && *id && used[*id] == 1) return &cpool[*id];
+    if (own && *id && used[*id] == 1) return &cpool[*id];
     for (n = 1; n < NCV && used[n]; n++) {}
     if (n >= NCV) { message("CURVE LIMIT REACHED", 1000); return 0; }
     cpool[n] = c;
-    *id = (u8)n; *cut = IP_CUSTOM;
+    *id = (u8)n;
+    if (g) kf[ed.sel].rcut = IP_CUSTOM + 1; else *cut = IP_CUSTOM;
     ed.dirty = 1;
     return &cpool[n];
 }
+/* L: the angle gets its own interpolation (as it moves now) / goes with the position again */
+static void cv_link(void)
+{
+    Key *k = &kf[ed.sel];
+    if (k->rcut) { k->rcut = k->rrsv = 0; message("ANGLE LINKED TO THE POSITION", 900); }
+    else { k->rcut = (u8)(k->cut + 1); k->rrsv = k->rsv; message("ANGLE SEPARATED FROM THE POSITION", 900); }
+    ed.dirty = 1;
+}
 
 /* plot area: x 0..1 left -> right, y CV_YMIN..CV_YMAX bottom -> top */
-static void cv_box(float *x0, float *y0, float *x1, float *y1)
+static void cv_box(int g, float *x0, float *y0, float *x1, float *y1)
 {
-    float h = g_h * 0.44f;
-    *x0 = g_w * 0.055f; *x1 = *x0 + h * 0.85f;
+    float h = g_h * 0.44f, w = h * 0.85f, room = g_w * (0.87f - 0.21f * K) * 0.5f;
+    if (ed.track == TR_CAM && w > room) w = room;           /* two graphs and the text side by side */
+    *x0 = g_w * 0.055f + (float)g * (w + g_w * 0.045f); *x1 = *x0 + w;
     *y1 = panel_top() - g_h * 0.075f; *y0 = *y1 - h;
 }
-static float cv_X(float x) { float a, b, c, d; cv_box(&a, &b, &c, &d); return a + (c - a) * x; }
-static float cv_Y(float v) { float a, b, c, d; cv_box(&a, &b, &c, &d); return d - (d - b) * (v - CV_YMIN) / (CV_YMAX - CV_YMIN); }
+static float cv_X(int g, float x) { float a, b, c, d; cv_box(g, &a, &b, &c, &d); return a + (c - a) * x; }
+static float cv_Y(float v) { float a, b, c, d; cv_box(0, &a, &b, &c, &d); return d - (d - b) * (v - CV_YMIN) / (CV_YMAX - CV_YMIN); }
 
-static void cv_msg(const char *what, int key)
+static void cv_msg(int g, const char *what, int key)
 {
-    char line[100], *e = sput(line, what);
+    char line[100], *e = sput(line, g ? "ANGLE " : "");
+    e = sput(e, what);
     e = sput(e, " - KEYFRAME "); e = iput(e, key + 1, 0); sput(e, ": CUSTOM");
     message(line, 700);
 }
@@ -4561,30 +4973,34 @@ static void curve_keys(int f, int shift)
 {
     u8 *cut, *id;
     int fa, fb, key, has = cv_target(&cut, &id, &fa, &fb, &key), ctrl = key_now[0x11], i;
+    int cam = ed.track == TR_CAM, g;
     Curve *c;
+    if (!cam) g_cv.sel &= 1;
+    g = g_cv.open ? g_cv.sel >> 1 : 0;                  /* the graph of the selected point */
     if (ctrl && pressed('C')) {                         /* Ctrl+C / Ctrl+V: copy / paste a curve */
         g_kmask['C'] = 1;
         if (!has) message("NO SEGMENT - SELECT A KEY THAT HAS A NEXT KEY (CAMERA / WEATHER / TIME)", 1200);
-        else { g_clip = seg_curve(*cut, *id); g_clip_ok = 1; message("CURVE COPIED", 700); }
+        else { g_clip = cv_shown(g, cut, id); g_clip_ok = 1; message("CURVE COPIED", 700); }
     }
     if (ctrl && pressed('V')) {
         g_kmask['V'] = 1;
         if (!g_clip_ok) message("NO CURVE COPIED - CTRL+C ON A SEGMENT FIRST", 1000);
         else if (!has) message("NO SEGMENT - SELECT A KEY THAT HAS A NEXT KEY (CAMERA / WEATHER / TIME)", 1200);
-        else if ((c = cv_edit(cut, id)) != 0) { *c = g_clip; ed.dirty = 1; cv_msg("CURVE PASTED", key); }
+        else if ((c = cv_edit(g, cut, id)) != 0) { *c = g_clip; ed.dirty = 1; cv_msg(g, "CURVE PASTED", key); }
     } else if (pressed('V')) {
         if (g_cv.open) g_cv.open = 0;
         else if (!has) message("NO SEGMENT TO EDIT - SELECT A KEY THAT HAS A NEXT KEY (CAMERA / WEATHER / TIME)", 1200);
         else if (*cut == IP_CUT) message("CUT SEGMENT - B: CHOOSE ANOTHER INTERPOLATION FIRST", 1200);
-        else { g_cv.open = 1; g_cv.drag = 0; g_cv.lb = 1; g_cv.cx = cv_X(0.5f); g_cv.cy = cv_Y(0.5f); }
+        else { g_cv.open = 1; g_cv.sel = 0; g_cv.drag = 0; g_cv.lb = 1; g_cv.cx = cv_X(0, 0.5f); g_cv.cy = cv_Y(0.5f); }
     }
     if (!g_cv.open) return;
     if (!has || *cut == IP_CUT) { g_cv.open = 0; return; }   /* the segment is gone */
     {
-        static const u8 TAKEN[] = { 0x01, 0x09, 0x25, 0x26, 0x27, 0x28, 'R', 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0xBC, 0xBE };
+        static const u8 TAKEN[] = { 0x01, 0x09, 0x25, 0x26, 0x27, 0x28, 'R', 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0xBC, 0xBE, 'L' };
         float st = shift ? 0.1f : 0.01f, dx = 0, dy = 0, mx = GF(A_MOUSE_X), my = GF(A_MOUSE_Y);
         int pre = -1;
-        if (pressed(0x09)) g_cv.sel ^= 1;                                  /* Tab: other point */
+        if (pressed(0x09)) g_cv.sel = (g_cv.sel + 1) & (cam ? 3 : 1);      /* Tab: next point */
+        if (cam && pressed('L')) cv_link();
         if (repeat(0x25)) dx = -st;
         if (repeat(0x27)) dx = st;
         if (repeat(0x26)) dy = st;
@@ -4602,24 +5018,27 @@ static void curve_keys(int f, int shift)
         g_cv.cy = fclamp(g_cv.cy + my, 0.0f, g_h - 1.0f);
         GF(A_MOUSE_X) = 0; GF(A_MOUSE_Y) = 0;
         if (lb_down) {                                                     /* left button: the nearest point */
-            Curve s = seg_curve(*cut, *id);
-            float d1x = g_cv.cx - cv_X(s.x1), d1y = g_cv.cy - cv_Y(s.y1), d2x = g_cv.cx - cv_X(s.x2), d2y = g_cv.cy - cv_Y(s.y2);
-            float a = d1x * d1x + d1y * d1y, b = d2x * d2x + d2y * d2y, r = g_h * 0.03f;
+            float best = g_h * 0.03f;
+            best *= best;
             g_cv.drag = 0;
-            if (a <= b && a < r * r) { g_cv.sel = 0; g_cv.drag = 1; }
-            else if (b < r * r) { g_cv.sel = 1; g_cv.drag = 1; }
+            for (i = 0; i < (cam ? 4 : 2); i++) {
+                Curve s = cv_shown(i >> 1, cut, id);
+                float ex = g_cv.cx - cv_X(i >> 1, i & 1 ? s.x2 : s.x1), ey = g_cv.cy - cv_Y(i & 1 ? s.y2 : s.y1), q = ex * ex + ey * ey;
+                if (q < best) { best = q; g_cv.sel = i; g_cv.drag = 1; }
+            }
         }
         if (!lb) g_cv.drag = 0;
         for (i = 0; i < (int)sizeof(TAKEN); i++) g_kmask[TAKEN[i]] = 1;
         if (pre >= 0 || dx != 0 || dy != 0 || (g_cv.drag && (mx != 0 || my != 0))) {
-            c = cv_edit(cut, id);
+            g = g_cv.sel >> 1;
+            c = cv_edit(g, cut, id);
             if (!c) return;
             if (pre >= 0) *c = CV_PRESET[pre];
             else {
-                float *px = g_cv.sel ? &c->x2 : &c->x1, *py = g_cv.sel ? &c->y2 : &c->y1;
+                float *px = g_cv.sel & 1 ? &c->x2 : &c->x1, *py = g_cv.sel & 1 ? &c->y2 : &c->y1;
                 if (g_cv.drag) {
                     float a, b, cc, d;
-                    cv_box(&a, &b, &cc, &d);
+                    cv_box(g, &a, &b, &cc, &d);
                     *px = (g_cv.cx - a) / (cc - a);
                     *py = CV_YMIN + (d - g_cv.cy) / (d - b) * (CV_YMAX - CV_YMIN);
                 } else { *px += dx; *py += dy; }
@@ -4638,62 +5057,91 @@ static char *pct_put(char *e, float v)
     return sput(e, "%");
 }
 
-static void draw_curve(void)
+/* one plot: graph g of the segment fa .. fb */
+static void draw_plot(int g, const Curve *cv, int fa, int fb, int active)
 {
-    static const char *TXT[] = { "MOUSE: DRAG A POINT", "TAB: OTHER POINT", "ARROWS: MOVE IT (SHIFT x10)",
-                                 "1-6: PRESETS", "   LINE / IN / OUT / IN-OUT", "   STRONG IN-OUT / OVERSHOOT",
-                                 "R: STRAIGHT LINE", ", / .: FRAME -/+1 (SHIFT 1 SEC)",
-                                 "CTRL+C / CTRL+V: COPY / PASTE", "V: CLOSE" };
-    u8 *cut, *id;
-    int fa, fb, key, i, n = 120;
-    float x0, y0, x1, y1, tx, lh = g_h * 0.026f * K, t;
-    char line[160], *e;
-    Curve c;
-    if (!g_cv.open || !cv_target(&cut, &id, &fa, &fb, &key)) return;
-    c = seg_curve(*cut, *id);
-    cv_box(&x0, &y0, &x1, &y1);
-    tx = x1 + g_w * 0.02f;                                                /* text right of the graph */
-    rect(x0 - g_w * 0.04f, y0 - g_h * 0.05f, tx + g_w * 0.21f * K, y1 + g_h * 0.03f, 0, 0, 0, 185);
-    e = sput(line, "CURVE  "); e = sput(e, TR_NAME[ed.track]); e = sput(e, " KEY "); e = iput(e, key + 1, 0);
-    e = sput(e, " TO "); e = iput(e, key + 2, 0); e = sput(e, "  FRAME "); e = iput(e, fa + 1, 0); e = sput(e, " - "); e = iput(e, fb + 1, 0);
-    e = sput(e, "  "); e = sput(e, ip_name(*cut, ed.track != TR_CAM));
-    if (*cut != IP_CUSTOM) sput(e, " (EDIT: CUSTOM)");
-    text(x0 - g_w * 0.03f, y0 - g_h * 0.040f, 0.65f, 255, 255, 255, line);
-    for (i = 0; i < (int)(sizeof(TXT) / sizeof(TXT[0])); i++) text(tx, y0 + lh * (float)i, 0.55f, 200, 200, 200, TXT[i]);
-    for (i = 0; i < 2; i++) {
-        e = sput(line, i ? "POINT 2   " : "POINT 1   ");
-        e = pct_put(e, i ? c.x2 : c.x1); e = sput(e, " TIME  "); e = pct_put(e, i ? c.y2 : c.y1);
-        sput(e, ed.track == TR_CAM ? " DISTANCE" : " VALUE");
-        text(tx, y0 + lh * (11.0f + (float)i), 0.55f, i == g_cv.sel ? 255 : 170, i == g_cv.sel ? 210 : 170, i == g_cv.sel ? 60 : 170, line);
-    }
+    static const u8 COL[2][3] = { { 110, 160, 255 }, { 255, 160, 75 } };
+    Curve c = *cv;
+    int i, n = 120, sel = active ? g_cv.sel & 1 : -1;
+    float x0, y0, x1, y1, t;
+    cv_box(g, &x0, &y0, &x1, &y1);
     rect(x0, y0, x1, y1, 22, 22, 22, 235);                                  /* plot: 0..100 % band lighter */
     rect(x0, cv_Y(1.0f), x1, cv_Y(0.0f), 38, 38, 38, 235);
+    if (active && ed.track == TR_CAM) {                                     /* yellow frame: the graph the keys work on */
+        rect(x0 - 2.0f, y0 - 2.0f, x1 + 2.0f, y0, 255, 210, 60, 255); rect(x0 - 2.0f, y1, x1 + 2.0f, y1 + 2.0f, 255, 210, 60, 255);
+        rect(x0 - 2.0f, y0, x0, y1, 255, 210, 60, 255); rect(x1, y0, x1 + 2.0f, y1, 255, 210, 60, 255);
+    }
     rect(x0, cv_Y(0.0f) - 1.0f, x1, cv_Y(0.0f) + 1.0f, 90, 90, 90, 255);
     rect(x0, cv_Y(1.0f) - 1.0f, x1, cv_Y(1.0f) + 1.0f, 90, 90, 90, 255);
-    rect(cv_X(0.5f) - 0.5f, cv_Y(1.0f), cv_X(0.5f) + 0.5f, cv_Y(0.0f), 60, 60, 60, 255);
+    rect(cv_X(g, 0.5f) - 0.5f, cv_Y(1.0f), cv_X(g, 0.5f) + 0.5f, cv_Y(0.0f), 60, 60, 60, 255);
     rect(x0, cv_Y(0.5f) - 0.5f, x1, cv_Y(0.5f) + 0.5f, 60, 60, 60, 255);
     text(x0 - g_w * 0.028f, cv_Y(1.0f) - g_h * 0.01f, 0.5f, 150, 150, 150, "100%");
     text(x0 - g_w * 0.020f, cv_Y(0.0f) - g_h * 0.01f, 0.5f, 150, 150, 150, "0%");
     for (i = 0; i < 24; i++) {                                              /* handle lines (dotted) */
         float u = ((float)i + 0.5f) / 24.0f;
-        float ax = cv_X(c.x1 * u), ay = cv_Y(c.y1 * u), bx = cv_X(1.0f + (c.x2 - 1.0f) * u), by = cv_Y(1.0f + (c.y2 - 1.0f) * u);
+        float ax = cv_X(g, c.x1 * u), ay = cv_Y(c.y1 * u), bx = cv_X(g, 1.0f + (c.x2 - 1.0f) * u), by = cv_Y(1.0f + (c.y2 - 1.0f) * u);
         rect(ax - 1.0f, ay - 1.0f, ax + 1.0f, ay + 1.0f, 140, 140, 140, 255);
         rect(bx - 1.0f, by - 1.0f, bx + 1.0f, by + 1.0f, 140, 140, 140, 255);
     }
     t = playback_t();
     if (fb > fa && t >= (float)fa && t <= (float)fb) {                     /* the frame on screen */
-        float px = cv_X((t - (float)fa) / (float)(fb - fa));
+        float px = cv_X(g, (t - (float)fa) / (float)(fb - fa));
         rect(px - 1.0f, y0, px + 1.0f, y1, 230, 70, 70, 255);
     }
     for (i = 0; i < n; i++) {                                               /* the curve: one column per step */
         float ya = cv_Y(curve_y(&c, (float)i / (float)n)), yb = cv_Y(curve_y(&c, (float)(i + 1) / (float)n));
         float lo = ya < yb ? ya : yb, hi = ya < yb ? yb : ya;
-        rect(cv_X((float)i / (float)n), lo - 1.5f, cv_X((float)(i + 1) / (float)n), hi + 1.5f, 110, 160, 255, 255);
+        rect(cv_X(g, (float)i / (float)n), lo - 1.5f, cv_X(g, (float)(i + 1) / (float)n), hi + 1.5f, COL[g][0], COL[g][1], COL[g][2], 255);
     }
     for (i = 0; i < 2; i++) {                                               /* the two points */
-        float px = cv_X(i ? c.x2 : c.x1), py = cv_Y(i ? c.y2 : c.y1), r = g_h * 0.008f;
-        if (i == g_cv.sel) rect(px - r - 2.0f, py - r - 2.0f, px + r + 2.0f, py + r + 2.0f, 0, 0, 0, 255);
-        rect(px - r, py - r, px + r, py + r, i == g_cv.sel ? 255 : 230, i == g_cv.sel ? 210 : 230, i == g_cv.sel ? 60 : 230, 255);
+        float px = cv_X(g, i ? c.x2 : c.x1), py = cv_Y(i ? c.y2 : c.y1), r = g_h * 0.008f;
+        if (i == sel) rect(px - r - 2.0f, py - r - 2.0f, px + r + 2.0f, py + r + 2.0f, 0, 0, 0, 255);
+        rect(px - r, py - r, px + r, py + r, i == sel ? 255 : 230, i == sel ? 210 : 230, i == sel ? 60 : 230, 255);
+    }
+}
+
+static void draw_curve(void)
+{
+    static const char *TXT[] = { "MOUSE: DRAG A POINT", "TAB: NEXT POINT", "ARROWS: MOVE IT (SHIFT x10)",
+                                 "1-6: PRESETS", "   LINE / IN / OUT / IN-OUT", "   STRONG IN-OUT / OVERSHOOT",
+                                 "R: STRAIGHT LINE", ", / .: FRAME -/+1 (SHIFT 1 SEC)",
+                                 "CTRL+C / CTRL+V: COPY / PASTE", "L: LINK ANGLE ON / OFF", "V: CLOSE" };
+    u8 *cut, *id;
+    int fa, fb, key, i, g, cam = ed.track == TR_CAM;
+    float x0, y0, x1, y1, tx, xa, lh = g_h * 0.026f * K;
+    char line[160], *e;
+    Curve c;
+    if (!g_cv.open || !cv_target(&cut, &id, &fa, &fb, &key)) return;
+    g = cam ? g_cv.sel >> 1 : 0;
+    cv_box(0, &x0, &y0, &x1, &y1); xa = x0;
+    if (cam) cv_box(1, &x0, &y0, &x1, &y1);
+    tx = x1 + g_w * 0.02f;                                                /* text right of the graphs */
+    rect(xa - g_w * 0.04f, y0 - g_h * (cam ? 0.075f : 0.05f), tx + g_w * 0.21f * K, y1 + g_h * 0.03f, 0, 0, 0, 185);
+    e = sput(line, "CURVE  "); e = sput(e, TR_NAME[ed.track]); e = sput(e, " KEY "); e = iput(e, key + 1, 0);
+    e = sput(e, " TO "); e = iput(e, key + 2, 0); e = sput(e, "  FRAME "); e = iput(e, fa + 1, 0); e = sput(e, " - "); e = iput(e, fb + 1, 0);
+    if (!cam) {
+        e = sput(e, "  "); e = sput(e, ip_name(*cut, 1));
+        if (*cut != IP_CUSTOM) sput(e, " (EDIT: CUSTOM)");
+    }
+    text(xa - g_w * 0.03f, y0 - g_h * (cam ? 0.066f : 0.040f), 0.65f, 255, 255, 255, line);
+    for (i = 0; i < (cam ? 11 : 10); i++) text(tx, y0 + lh * (float)i, 0.55f, 200, 200, 200, TXT[!cam && i == 9 ? 10 : i]);
+    for (i = 0; i < (cam ? 2 : 1); i++) {
+        int on = i == g;
+        c = cv_shown(i, cut, id);
+        draw_plot(i, &c, fa, fb, on);
+        if (!cam) break;
+        e = sput(line, i ? "ANGLE: " : "POSITION: ");
+        e = sput(e, !i ? ip_name(*cut, 0) : ang_own(key) ? ip_name(kf[key].rcut - 1, 0) : "LINKED");
+        if (i && is_look(kf[key].type)) sput(e, "  (ROLL / ZOOM ONLY)");
+        text(cv_X(i, 0.0f), y0 - g_h * 0.034f, 0.6f, on ? 255 : 170, on ? 210 : 170, on ? 60 : 170, line);
+    }
+    c = cv_shown(g, cut, id);
+    for (i = 0; i < 2; i++) {
+        int on = i == (g_cv.sel & 1);
+        e = sput(line, i ? "POINT 2   " : "POINT 1   ");
+        e = pct_put(e, i ? c.x2 : c.x1); e = sput(e, " TIME  "); e = pct_put(e, i ? c.y2 : c.y1);
+        sput(e, !cam ? " VALUE" : g ? " ANGLE" : " DISTANCE");
+        text(tx, y0 + lh * ((cam ? 12.0f : 11.0f) + (float)i), 0.55f, on ? 255 : 170, on ? 210 : 170, on ? 60 : 170, line);
     }
     rect(g_cv.cx - 4.0f, g_cv.cy - 4.0f, g_cv.cx + 4.0f, g_cv.cy + 4.0f, 0, 0, 0, 255);   /* mouse cursor */
     rect(g_cv.cx - 2.5f, g_cv.cy - 2.5f, g_cv.cx + 2.5f, g_cv.cy + 2.5f, 255, 255, 255, 255);
@@ -4742,6 +5190,7 @@ static void draw_editor_hud(void)
             e = sput(e, "  "); e = sput(e, KF_NAME[kf[ed.sel].type]);
             if (kf[ed.sel].tgt) { e = sput(e, " ("); e = tgt_put(e, kf[ed.sel].tgt); e = sput(e, ")"); }
             e = sput(e, "  "); e = sput(e, ip_name(kf[ed.sel].cut, 0));
+            e = ang_put(e, ed.sel);
         }
         if (at >= 0) e = sput(e, "    [ON KEYFRAME]");
         if (ed.freecam) { e = sput(e, "    FOV "); iput(e, (int)(ed.fc.fov + 0.5f), 0); }

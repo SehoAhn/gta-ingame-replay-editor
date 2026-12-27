@@ -3864,7 +3864,7 @@ static struct {
 static short vis[MAXFILES];            /* the listed files (FIND filter): menu.sel / top index vis[] */
 static int nvis;
 #define MENU_ITEMS 3
-#define RE_VERSION "v1.05.1"               /* shown at the right end of the F6 panel header */
+#define RE_VERSION "v1.06"                 /* shown at the right end of the F6 panel header */
 
 static int newer_ft(const u32 *a, const u32 *b) { return a[1] != b[1] ? a[1] > b[1] : a[0] > b[0]; }
 static int newer(const FileEnt *a, const FileEnt *b) { return newer_ft(a->ft, b->ft); }

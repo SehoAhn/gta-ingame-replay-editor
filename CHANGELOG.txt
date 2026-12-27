@@ -1,3 +1,7 @@
+- v1.06 (2026/Dec/28):
+  · Added AUTO interpolation (B key): the camera passes every keyframe without a sudden change of speed or direction, however unevenly the keyframes are spaced
+  · The curve graph of the CAMERA track (V key) is now two graphs, POSITION and ANGLE, which can be edited separately (L key: link / separate)
+  · Projects saved with v1.06 do not open in older versions (older projects still open in v1.06)
 - v1.05.1 (VC only, 2026/Dec/26):
   · Fixed bug: a sub replay's player.txd (Looks\SUBn folder) was ignored and the main player's skin (player.bmp) was shown instead
 - v1.05.1 (SA only, 2026/Dec/17):
