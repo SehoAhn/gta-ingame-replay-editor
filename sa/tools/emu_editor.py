@@ -944,7 +944,7 @@ def frac15():
     return sum(x * y for x, y in zip(q, d)) / sum(x * x for x in d)
 def cat(u): return 0.5 * (u + 3 * u * u - 2 * u ** 3)   # spline with the end keys doubled
 U15 = seg_u(15, 0, 60)                                     # by time (SMOOTH) / 0.25
-EXPECT = [("SMOOTH", cat(U15)), ("LINEAR", U15), ("EASE IN", cat(U15 ** 2)), ("EASE OUT", cat(1 - (1 - U15) ** 2)),
+EXPECT = [("SMOOTH", cat(U15)), ("AUTO", U15 + U15 ** 2 - U15 ** 3), ("LINEAR", U15), ("EASE IN", cat(U15 ** 2)), ("EASE OUT", cat(1 - (1 - U15) ** 2)),
           ("EASE IN-OUT", cat(U15 * U15 * (3 - 2 * U15))), ("CONSTANT SPEED", U15), ("CUSTOM", U15)]   # CUSTOM: straight = by distance
 frame([0x21]); frame([ord('B')]); frame()
 for name, want in EXPECT:
@@ -1173,12 +1173,12 @@ MUS_TAIL = 272                                           # v7: music (u32 on, na
 CV0 = 4                                                  # v8: CUSTOM curves (u32 n = 0 here + n x 16)
 def clo_tail(n): return 4 + 384 * n + MUS_TAIL + CV0          # v6: u32 n + n x (on, CLOTHES 120, name 260); v7 + music; v8 + curves
 CT1 = clo_tail(1)
-check(struct.unpack_from("<I", pj, 4)[0] == 8 and len(pj) == 292 + 48 * 2 + ENV + 4 + len(src_bytes) + 4 + CT1
-      and pj[292 + 96 + ENV + 4:-4 - CT1] == src_bytes and pj[-4 - CT1:-CT1] == bytes(4)
+check(struct.unpack_from("<I", pj, 4)[0] == 9 and len(pj) == 292 + 52 * 2 + ENV + 4 + len(src_bytes) + 4 + CT1
+      and pj[292 + 104 + ENV + 4:-4 - CT1] == src_bytes and pj[-4 - CT1:-CT1] == bytes(4)
       and pj[-CT1:] == struct.pack("<I", 1) + bytes(384) + bytes(MUS_TAIL) + bytes(CV0),
-      "project v8: keys + weather/time keys + the source replay byte for byte + no sub (%d bytes)" % len(pj))
+      "project v9: keys + weather/time keys + the source replay byte for byte + no sub (%d bytes)" % len(pj))
 PRJ_IN, PRJ_OUT = struct.unpack_from("<ii", pj, 20)
-KEY_T = [struct.unpack_from("<i", pj, 292 + 48 * k)[0] for k in range(2)]
+KEY_T = [struct.unpack_from("<i", pj, 292 + 52 * k)[0] for k in range(2)]
 check(25 * 33 <= PRJ_IN <= 35 * 45 and 0 <= KEY_T[0] < KEY_T[1] and PRJ_OUT > PRJ_IN,
       "v5 stores positions in ms from the main start (in %d ms, out %d ms, keys %s)" % (PRJ_IN, PRJ_OUT, KEY_T))
 check(fsstate["cwd"] == "root", "directory restored after saving")
@@ -1249,7 +1249,7 @@ check("replay.rep" not in names and rd8(MODE) == 1 and toast_with("PROJECT LOADE
 frame([0x24]); frame()
 check(shown() == 30 and "KEYFRAMES 2" in hudline("START"), "keyframes and start mark restored without the .rep")
 frame([0x76]); frame()
-check(bytes(FS[("docs", newest_prj())])[292 + 96 + ENV + 4:-4 - CT1] == src_bytes, "saving again keeps the embedded replay")
+check(bytes(FS[("docs", newest_prj())])[292 + 104 + ENV + 4:-4 - CT1] == src_bytes, "saving again keeps the embedded replay")
 exit_ed()
 open_from_menu(1, P2)
 nplay = 0
@@ -1257,7 +1257,8 @@ while rd8(MODE) == 1 and nplay < 400: nplay += 1; frame()
 check(play_len_ok(nplay), "PLAY .prj works without the .rep (%d frames)" % nplay)
 FS[("docs", "replay.rep")] = saved_rep
 # old v2 project (no replay inside) still loads from its .rep
-v2 = bytearray(FS[("docs", P2)][:292 + 96]); struct.pack_into("<I", v2, 4, 2)
+v2 = FS[("docs", P2)]; v2 = bytearray(v2[:292 + 48] + v2[292 + 52:292 + 100])     # keys of 48 bytes
+struct.pack_into("<I", v2, 4, 2)
 struct.pack_into("<ii", v2, 20, 30, 200)                   # v2: in / out / key positions are frames
 struct.pack_into("<i", v2, 292, 0); struct.pack_into("<i", v2, 292 + 48, 60)
 FS[("docs", "old.edit.prj")] = v2; touch(("docs", "old.edit.prj"))
@@ -1924,7 +1925,7 @@ check(ok and r == (0x00386000, 0, 0), "civilian: unchanged")
 frame([0x77]); frame()
 P6 = newest_prj()
 raw6 = bytes(FS[("docs", P6)])
-check(struct.unpack_from("<I", raw6, 4)[0] == 8 and OUT_CLO in raw6 and b"outfit.rep" in raw6, "F8: project v6 with the clothes (%s)" % P6)
+check(struct.unpack_from("<I", raw6, 4)[0] == 9 and OUT_CLO in raw6 and b"outfit.rep" in raw6, "F8: project v6 with the clothes (%s)" % P6)
 exit_ed()
 if status_line(): exit_ed()                                # unsaved changes: F6 again
 state["dress"] = []
@@ -2066,7 +2067,7 @@ frame([0x77]); frame()
 MP7 = newest_prj(); raw7 = bytes(FS[("docs", MP7)])
 tail = raw7[-276:-4]
 on7, nm7, off7, vol7 = struct.unpack_from("<I", tail, 0)[0], tail[4:264].split(b"\0")[0], struct.unpack_from("<i", tail, 264)[0], struct.unpack_from("<i", tail, 268)[0]
-check(struct.unpack_from("<I", raw7, 4)[0] == 8 and on7 == 1 and nm7 == b"song.mp3" and vol7 == 90 and b"\xff\xfb\x90\x00" not in raw7,
+check(struct.unpack_from("<I", raw7, 4)[0] == 9 and on7 == 1 and nm7 == b"song.mp3" and vol7 == 90 and b"\xff\xfb\x90\x00" not in raw7,
       "F8: project v7 with the music name, start %d ms, volume %d%% - no mp3 data" % (off7, vol7))
 exit_ed()
 if status_line(): exit_ed()
@@ -2166,7 +2167,7 @@ def prog(k, fr):                                           # progress along key 
     return sum(x * y for x, y in zip(q, d)) / sum(x * x for x in d)
 frame([0x24]); frame(); frame([0x21]); frame()
 frame([ord('V')]); frame()
-check("CURVE" in status_line() and any(t.startswith("CURVE  CAMERA KEY 1 TO 2  FRAME 1 - 61  SMOOTH (EDIT: CUSTOM)") for t in cvtexts()),
+check("CURVE" in status_line() and any(t.startswith("CURVE  CAMERA KEY 1 TO 2  FRAME 1 - 61") for t in cvtexts()) and "POSITION: SMOOTH" in state["text"],
       "V: the graph of key 1 > 2 opens, SMOOTH not changed yet %s" % cvtexts())
 sp0 = status_line().split("   ")[2]
 frame([ord('2')]); frame()
@@ -2189,7 +2190,7 @@ def mv(dx, dy, held, inv=0):                              # the game's mouse sta
     fset(0xB73424, dx); fset(0xB73428, -dy if inv else dy)                  # 1 pixel per unit
     frame()
     return fget(0xB73424), fget(0xB73428)
-frame([0x09]); frame()                                     # Tab: point 2 selected, the drag picks point 1
+for _ in range(3): frame([0x09]); frame()                  # Tab (4 points): point 1 > 2 .., the drag picks point 1
 mz = mv(-PW / 6, PH / 2 / 6, False)
 mv(0, 0, True)
 mv(PW * 0.1, -PH / 2 * 0.2, True); mv(0, 0, False)
@@ -2263,8 +2264,8 @@ for n in range(1, 6):
     off = len(raw) - 4 - 16 * n
     if struct.unpack_from("<I", raw, off)[0] == n: nc = n; break
 cvs = [struct.unpack_from("<4f", raw, len(raw) - 16 * nc + 16 * i) for i in range(nc)]
-check(struct.unpack_from("<I", raw, 4)[0] == 8 and nc == 3 and any(abs(c[1] - 1.5) < 1e-6 for c in cvs),
-      "F8: project v8 with 3 curves at the end (%s)" % [tuple(round(x, 3) for x in c) for c in cvs])
+check(struct.unpack_from("<I", raw, 4)[0] == 9 and nc == 3 and any(abs(c[1] - 1.5) < 1e-6 for c in cvs),
+      "F8: project v9 with 3 curves at the end (%s)" % [tuple(round(x, 3) for x in c) for c in cvs])
 exit_ed()
 if status_line(): exit_ed()
 open_found(CP)
@@ -2293,6 +2294,134 @@ check(max(abs(a - b) for a, b in zip(c0, P_LIN)) < 1e-6 and c1 == (1.0, 1.5, 0.0
 exit_ed()
 if status_line(): exit_ed()
 FS.pop(("docs", "badcurve.edit.prj"))
+
+# ---------------- AUTO interpolation, POSITION / ANGLE graphs, project v9 ----------
+DOCS0 = set(FS)                                            # (the files saved here are removed again)
+open_from_menu(0, "replay.rep")
+frame([0x09]); frame()
+AF, AK = [0, 60, 90, 150], []                              # uneven: 60 / 30 / 60 frames, each key turned and moved
+for k in range(4):
+    if k:
+        for _ in range((AF[k] - AF[k - 1]) // 30): frame([0x10, 0x27]); frame([0x10])
+        for _ in range((20, 6, 25)[k - 1]): frame([ord("DWD"[k - 1])])
+        fset(0xB73424, (60.0, -100.0, 90.0)[k - 1]); frame(); fset(0xB73424, 0.0); frame()
+    frame([ord('K')]); frame(); AK.append((campos(), camfwd()))
+frame([0x09]); frame()
+def yaw(): f = camfwd(); return math.atan2(f[1], f[0])
+def wrap(a): return (a + math.pi) % (2 * math.pi) - math.pi
+def goto_fr(fr):
+    fw_, bk_ = (0xBE, 0xBC) if "CURVE" in status_line() else (0x27, 0x25)
+    while shown() < fr: frame([fw_]); frame()
+    while shown() > fr: frame([bk_]); frame()
+def track(a, b):                                           # camera on frames a .. b
+    out = []
+    for fr in range(a, b + 1): goto_fr(fr); out.append((campos(), yaw(), camfwd()))
+    return out
+def same(a, b, what): return max(abs(x - y) for p, q in zip(a, b) for x, y in zip(p[what] if what != 1 else [p[1]], q[what] if what != 1 else [q[1]])) < 1e-4
+def kinks(tr, a, keys):                                    # speed change at the keys compared with the largest one elsewhere near
+    v = [[(tr[i + 1][0][k] - tr[i][0][k]) / (tpos(a + i + 1) - tpos(a + i)) for k in range(3)] +
+         [10 * wrap(tr[i + 1][1] - tr[i][1]) / (tpos(a + i + 1) - tpos(a + i))] for i in range(len(tr) - 1)]
+    dv = {a + i + 1: math.dist(v[i], v[i + 1]) for i in range(len(v) - 1)}
+    return [dv[k] / max(max(dv[k + j] for j in (-3, -2, 2, 3)), 1e-9) for k in keys]
+def sel_key(n):
+    frame([0x24]); frame(); frame([0x21]); frame()
+    for _ in range(n - 1): frame([0x22]); frame()
+def ipname(): return hudline("KEYFRAMES").split("  ON KEYFRAME")[0].split("  ANGLE:")[0].rstrip().split("  ")[-1]
+def bkey(name):
+    for _ in range(12):
+        if ipname() == name: return
+        frame([ord('B')]); frame()
+sm = track(55, 95)
+for n in (1, 2, 3): sel_key(n); bkey("AUTO")
+check(ipname() == "AUTO", "B: AUTO after SMOOTH (%s)" % hudline("KEYFRAMES")[-30:])
+au = track(0, 150)
+ks, ka = kinks(sm, 55, (60, 90)), kinks(au, 0, (60, 90))
+check(max(ks) > 1.7 and max(ka) < 1.5, "AUTO: no speed jump at the keys (SMOOTH %s, AUTO %s x the change around)" % ([round(x, 1) for x in ks], [round(x, 1) for x in ka]))
+check(all(math.dist(au[f][0], AK[k][0]) < 1e-2 and math.dist(au[f][2], AK[k][1]) < 1e-3 for k, f in enumerate(AF)), "AUTO passes exactly through every key")
+ends = [math.dist(au[i][0], au[i + 1][0]) for i in (148, 149)]
+check(ends[1] < ends[0] and ends[1] < 0.2 * math.dist(AK[2][0], AK[3][0]) / 60, "AUTO comes to rest on the last key %s" % ends)
+# next to LINEAR: the speed of the linear part
+sel_key(2); bkey("LINEAR"); mx = track(50, 100)
+check(max(kinks(mx, 50, (60, 90))) < 3, "AUTO next to LINEAR: takes over its speed %s" % [round(x, 1) for x in kinks(mx, 50, (60, 90))])
+sel_key(2); bkey("AUTO")
+# the two graphs
+sel_key(2); frame([ord('V')]); frame()
+def lab(p): return next((t for t in state["text"] if t.startswith(p)), None)
+check(lab("POSITION: ") == "POSITION: AUTO" and lab("ANGLE: ") == "ANGLE: LINKED" and lab("L: LINK"), "V: POSITION and ANGLE graphs (%s / %s)" % (lab("POSITION"), lab("ANGLE")))
+bx = [r for r, c in state["rects"] if c == bytes((22, 22, 22, 235))]
+check(len(bx) == 2 and bx[0][2] < bx[1][0] and max(r[2] for r in bx) < 1920 * 0.9, "two plots side by side %s" % [tuple(round(v) for v in b) for b in bx])
+a0 = track(60, 90)
+for _ in range(2): frame([0x09]); frame()                  # Tab x2: the angle graph
+frame([ord('4')]); frame()                                  # EASE IN-OUT preset on it
+a1 = track(60, 90)
+check(lab("POSITION: ") == "POSITION: AUTO" and lab("ANGLE: ") == "ANGLE: CUSTOM" and "AUTO  ANGLE: CUSTOM" in hudline("KEYFRAMES"), "angle graph edited: its own CUSTOM, the position stays AUTO")
+check(same(a0, a1, 0) and not same(a0, a1, 1), "editing the angle leaves the position alone")
+P_IO = (1 / 3, 0, 2 / 3, 1)
+q0, q1 = a1[0][1], a1[-1][1]
+gs = [wrap(a1[i][1] - q0) / wrap(q1 - q0) for i in (8, 22)]; wn = [cvy(P_IO, seg_u(60 + i, 60, 90)) for i in (8, 22)]
+check(max(abs(g - w) for g, w in zip(gs, wn)) < 0.02, "ANGLE curve = share of the turning %s (want %s)" % (gs, wn))
+for _ in range(2): frame([0x09]); frame()                  # Tab: back to position point 1
+frame([ord('2')]); frame(); a2 = track(60, 90)
+check(lab("POSITION: ") == "POSITION: CUSTOM" and same(a1, a2, 1) and not same(a1, a2, 0), "editing the position leaves the separate angle alone")
+frame([0x11, ord('C')]); frame([0x11])
+for _ in range(2): frame([0x09]); frame()
+frame([0x11, ord('V')]); pasted = toast_with("ANGLE CURVE PASTED - KEYFRAME 2: CUSTOM"); frame([0x11]); frame()
+check(pasted, "position curve pasted on the angle graph")
+frame([ord('L')]); l1 = toast_with("ANGLE LINKED"); frame(); a3 = track(60, 90)
+check(l1 and lab("ANGLE: ") == "ANGLE: LINKED" and same(a2, a3, 0), "L: linked again, the position stays")
+frame([ord('L')]); l2 = toast_with("ANGLE SEPARATED"); frame()
+check(l2 and lab("ANGLE: ") == "ANGLE: CUSTOM", "L: separated, with the curve it had")
+frame([0x09]); frame(); frame([0x09]); frame(); frame([ord('6')]); frame()
+gc = [r for r, c in state["rects"] if c[:3] == bytes((255, 160, 75))]
+check(len(gc) == 120 and min(r[3] for r in gc) > bx[1][3] + (bx[1][1] - bx[1][3]) * 0.24, "the shared curve is copied on editing: the angle keeps its shape")
+# mouse: a point of the angle graph
+frame([ord('L')]); frame(); frame([ord('1')]); frame()
+frame([ord('V')]); frame(); frame([ord('V')]); frame()     # cursor back in the middle of the POSITION plot
+GD = bx[1][0] - bx[0][0]; mv(GD - (bx[0][2] - bx[0][0]) / 6, PH / 2 / 6, False); mv(0, 0, True); mv(PW * 0.1, 0, True); mv(0, 0, False); frame()
+check(lab("ANGLE: ") == "ANGLE: CUSTOM" and any(t.startswith("POINT 1   43% TIME  33% ANGLE") for t in state["text"]),
+      "mouse: drag a point of the ANGLE graph %s" % [t for t in state["text"] if t.startswith("POINT")])
+frame([ord('V')]); frame()
+sel_key(3)
+while "LOOK AT PLAYER" not in hudline("KEYFRAMES") or "FOLLOW" in hudline("KEYFRAMES"): frame([ord('T')]); frame()
+frame([ord('V')]); frame()
+check("ROLL / ZOOM ONLY" in (lab("ANGLE: ") or ""), "LOOK key: %s" % lab("ANGLE: "))
+frame([ord('V')]); frame()
+sel_key(2); frame([ord('V')]); frame(); frame([ord('L')]); frame(); frame([ord('V')]); frame(); bkey("AUTO")
+lk = track(85, 95); goto_fr(150); l3 = yaw()
+check(max(abs(wrap(lk[i + 1][1] - lk[i][1])) for i in range(10)) < 0.1 and abs(wrap(l3 - math.atan2(AK[3][1][1], AK[3][1][0]))) < 1e-3,
+      "AUTO: FREE > LOOK > FREE without a jump of the direction (largest step %.3f rad)" % max(abs(wrap(lk[i + 1][1] - lk[i][1])) for i in range(10)))
+sel_key(2); frame([ord('V')]); frame()                     # key 2: position EASE IN, angle EASE IN-OUT again
+for _ in range(2): frame([0x09]); frame()
+frame([ord('4')]); frame()
+for _ in range(2): frame([0x09]); frame()
+frame([ord('2')]); frame(); frame([ord('V')]); frame()
+# a new key after an AUTO key is AUTO
+goto_fr(120); frame([ord('K')]); frame()
+check(ipname() == "AUTO", "a new key after an AUTO key: AUTO"); frame([0x2E]); frame()
+# save, reopen (v9)
+r0 = track(45, 105)
+frame([0x77]); frame(); AP = newest_prj(); raw = bytes(FS[("docs", AP)])
+ky = [struct.unpack_from("<8B", raw, 292 + 52 * k + 44) for k in range(4)]
+check(struct.unpack_from("<I", raw, 4)[0] == 9 and [k[1] for k in ky] == [8, 7, 8, 0] and ky[1][4] == 8 and ky[1][5] and ky[0][4] == ky[2][4] == 0,
+      "F8: project v9, key bytes type, cut, target, curve, angle, its curve: %s" % ky)
+exit_ed()
+if status_line(): exit_ed()
+open_found(AP); r1 = track(45, 105)
+check(same(r0, r1, 0) and same(r0, r1, 1), "reopened: the same camera on every frame")
+exit_ed()
+if status_line(): exit_ed()
+bad = bytearray(raw); bad[292 + 52 + 48:292 + 52 + 50] = bytes((200, 250)); bad[292 + 48:292 + 50] = bytes((2, 3)); bad[292 + 104 + 48] = 9; bad[292 + 104 + 49] = 99
+FS[("docs", "badkeys.edit.prj")] = bad; touch(("docs", "badkeys.edit.prj")); open_found("badkeys.edit.prj")
+frame([0x77]); frame(); raw2 = bytes(FS[("docs", newest_prj())]); kz = [struct.unpack_from("<2B", raw2, 292 + 52 * k + 48) for k in range(4)]
+check(kz == [(0, 0), (0, 0), (9, 0), (0, 0)], "bad angle bytes in the file: cleaned %s" % kz)
+exit_ed()
+if status_line(): exit_ed()
+v8 = bytearray(raw[:292] + b"".join(raw[292 + 52 * k:292 + 52 * k + 48] for k in range(4)) + raw[292 + 208:]); struct.pack_into("<I", v8, 4, 8)
+FS[("docs", "older.edit.prj")] = v8; touch(("docs", "older.edit.prj")); open_found("older.edit.prj"); r2 = track(45, 105)
+check("KEYFRAMES 4" in hudline("KEYFRAMES") and same(r0, r2, 0) and not same(r0, r2, 1) and "ANGLE:" not in hudline("KEYFRAMES"), "a v8 file (48-byte keys): opens, angles LINKED")
+exit_ed()
+if status_line(): exit_ed()
+for k in set(FS) - DOCS0: FS.pop(k); FTIME.pop(k, None)
 
 # ---------------- many files: the newest are listed, .rep files never push the .prj out ----------
 import time as _time

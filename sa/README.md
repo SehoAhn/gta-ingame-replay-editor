@@ -92,14 +92,14 @@ To watch the result, choose F6 → PLAY REPLAY and pick the `.prj` (trim, camera
 | | Mouse | Look |
 | | Z C / R | Roll / reset roll |
 | | - = | Field of view wider / narrower |
-| Keyframes | K | Add at the current frame (updates it if one exists) — same type as the previous keyframe |
+| Keyframes | K | Add at the current frame (updates it if one exists) — same type as the previous keyframe, and AUTO interpolation if the previous one has it |
 | | Del | Delete the selected keyframe |
 | | [ / ] | Move the selected keyframe one frame back / forward (all tracks; does nothing if that frame already has a key) |
 | | PgUp / PgDn | Select the previous / next keyframe |
 | | T | Change type: RECORDED CAMERA → FOLLOW PLAYER → LOOK AT PLAYER → FOLLOW & LOOK AT PLAYER → FREE |
 | | Shift+T | Change the target player: MAIN PLAYER → SUB 1 → … → SUB n (the sub replays loaded) |
-| | B / Shift+B | Interpolation to the next keyframe, forward / backward: SMOOTH → LINEAR → EASE IN → EASE OUT → EASE IN-OUT → CONSTANT SPEED → CUSTOM → CUT (see below) |
-| | V | Curve graph of the selected keyframe's segment (to the next keyframe): edit its interpolation curve (CUSTOM, see below). Also on the WEATHER / TIME tracks |
+| | B / Shift+B | Interpolation to the next keyframe, forward / backward: SMOOTH → AUTO → LINEAR → EASE IN → EASE OUT → EASE IN-OUT → CONSTANT SPEED → CUSTOM → CUT (see below) |
+| | V | Curve graphs of the selected keyframe's segment (to the next keyframe): edit its interpolation curves, the camera's POSITION and ANGLE separately (CUSTOM, see below). One graph on the WEATHER / TIME tracks |
 | | Ctrl+C / Ctrl+V | Copy the curve of the selected segment / paste it on another segment (also between the CAMERA, WEATHER and TIME tracks) |
 | | P | Preview from the start mark |
 | Tracks | ↑ / ↓ | Select the track to edit: CAMERA / WEATHER / TIME (/ MUSIC when music is set / SUB 1 … SUB 9 for the sub replays added) — K, Del, PgUp/PgDn and B apply to the selected track |
@@ -131,7 +131,8 @@ Each keyframe sets how the camera moves from it to the next keyframe:
 
 | Type | Movement to the next keyframe |
 |---|---|
-| SMOOTH | Smooth curve through the keyframes (default) |
+| SMOOTH | Smooth curve through the keyframes (default). The path is smooth, but the speed can change suddenly at a keyframe when the keyframes are unevenly spaced |
+| AUTO | Passes every keyframe without a sudden change of speed or direction, whatever the spacing (see below) |
 | LINEAR | Straight line at a steady speed; changes direction sharply at the keyframes |
 | EASE IN | Starts from a standstill and speeds up |
 | EASE OUT | Slows down and stops at the next keyframe |
@@ -143,7 +144,18 @@ Each keyframe sets how the camera moves from it to the next keyframe:
 The easing types also apply to the direction, roll and field of view. On the CAMERA lane, segments other than SMOOTH have a
 thin speed bar (bright = fast, dark = slow).
 
-### Curve graph (V) — CUSTOM interpolation
+**AUTO** works out by itself how fast the camera passes each keyframe, from the distance and the time to the keyframes
+before and after it. For a whole smooth camera move, set all its keyframes to AUTO: a new keyframe after an AUTO
+keyframe is AUTO as well.
+
+- It stops smoothly on the last keyframe and before a CUT, where the camera holds still. Between two keyframes at the
+  same place it stays still.
+- Next to a segment with another interpolation, AUTO takes over the speed that segment has at the keyframe.
+- Between a LOOK AT and a FREE / FOLLOW keyframe, AUTO turns smoothly from the player to the keyframe's own direction (or back).
+  Going to or from RECORDED CAMERA stays a cut.
+- The path may bend a little more than with SMOOTH; check it where the camera passes close to a wall.
+
+### Curve graphs (V) — CUSTOM interpolation
 
 V opens a graph of the selected keyframe's segment (to the next keyframe) on the CAMERA, WEATHER or TIME track:
 across = time through the segment, up = progress. On the CAMERA track the progress is the share of the distance along
@@ -157,10 +169,23 @@ WEATHER / TIME tracks it is the weather change / time-lapse.
   little and comes back (overshoot). The weather / time tracks stay within 0 – 100 %.
 - The camera on screen follows every change; a red line in the graph marks the frame on screen.
 
+On the CAMERA track there are two graphs side by side:
+
+- **POSITION**: the camera's movement (share of the distance along the path).
+- **ANGLE**: its direction, roll and zoom (share of the turning). With the LOOK AT types the direction is always
+  the player's, so the graph only changes the roll, the zoom and the change to another target player.
+- The angle is **LINKED** at first: it goes with the position, as in the versions before. Moving a point of the ANGLE graph
+  separates it; from then on each graph is edited without changing the other. L links it again. To change only the
+  position, press L first (the angle keeps moving as it does), then edit the POSITION graph.
+- The presets, R and Ctrl+C / Ctrl+V work on the graph of the selected point (yellow frame).
+- Editing an AUTO segment starts from the closest curve. It is a CUSTOM segment then, so its path and its speed at the keyframes
+  may change a little. The graph that is not edited stays AUTO when the two are separated.
+
 | Key (graph open) | Action |
 |---|---|
 | Mouse | Moves the graph's own cursor (the camera does not turn while the graph is open); left button drags the point under the cursor |
-| Tab | Select the other point |
+| Tab | Select the next point (CAMERA: position 1 → position 2 → angle 1 → angle 2) |
+| L | CAMERA: separate the angle from the position / link it again |
 | ← → ↑ ↓ | Move the selected point by 1 % (Shift: 10 %) |
 | 1 – 6 | Presets: straight line / EASE IN / EASE OUT / EASE IN-OUT / strong EASE IN-OUT / overshoot |
 | R | Straight line |
@@ -169,7 +194,7 @@ WEATHER / TIME tracks it is the weather change / time-lapse.
 | Ctrl+C / Ctrl+V | Copy / paste a curve |
 | V | Close the graph |
 
-The curves are saved in the project. The last keyframe (no next one) and CUT segments have no curve to edit.
+The curves are saved in the project. Projects saved by this version do not open in older versions of the mod. The last keyframe (no next one) and CUT segments have no curve to edit.
 
 ### Weather / time tracks
 
