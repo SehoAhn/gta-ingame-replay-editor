@@ -1567,7 +1567,7 @@ check(not merged_ok(frs) and set(r[1] for fr in frs for t, r, _b in fr if t == 4
       "without the sub only the main peds remain")
 exit_ed(); frame([0x75]); frame()                          # unsaved -> second F6
 # PLAY of the project with the sub
-VLIVE.clear()
+VLIVE.clear(); state["timers"] = []
 open_from_menu(1, SUBP)
 nplay, pls, stale, stale_idx = 0, set(), [0], set()
 while rd8(MODE) == 1 and nplay < n_early + 300:
@@ -1576,7 +1576,10 @@ while rd8(MODE) == 1 and nplay < n_early + 300:
     nplay += 1; frame()
     old = {i: state["plays"] - v for i, v in VLIVE.items() if state["plays"] - v > 3}
     if old: stale.append(max(old.values())); stale_idx.update(old)
-check(nplay >= n_early - 5 and len(pls) >= 2, "PLAY .prj with SUB 1: whole range played (%d frames), two players %s" % (nplay, sorted(pls)))
+# recorded frames, not displayed ones: SMOOTH plays by time, a recording faster than the display (33 ms here) has fewer of those
+nrec = len(set(state["timers"]))
+check(rd8(MODE) != 1 and nrec == n_early and len(pls) >= 2, "PLAY .prj with SUB 1: whole range played (%d of %d recorded frames, %d displayed), two players %s"
+      % (nrec, n_early, nplay, sorted(pls)))
 check(max(stale) <= 3, "PLAY .prj with SUB 1: no vehicle left without updates (deleted ones are deleted; max %d frames stale, idx %s)"
       % (max(stale), stale_idx))
 for _ in range(10): frame()
